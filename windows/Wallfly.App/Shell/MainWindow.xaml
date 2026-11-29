@@ -115,12 +115,15 @@
               <RowDefinition Height="Auto" />
               <RowDefinition Height="Auto" />
               <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
             <views:MeetingEditorView x:Name="Editor" DataContext="{Binding Current}" />
             <views:LiveTranscriptBox x:Name="TranscriptBox" Grid.Row="1" DataContext="{Binding Current}" Visibility="{Binding IsTranscriptBoxVisible, Converter={StaticResource VisibleWhen}, FallbackValue=Collapsed}" />
+            <!-- Images pasted into "My notes" (Ctrl+V): outside the tab bodies, so the same on all three tabs; hidden without images. -->
+            <views:AttachmentStrip x:Name="Attachments" Grid.Row="2" DataContext="{Binding Current}" Visibility="{Binding HasAttachments, Converter={StaticResource VisibleWhen}, FallbackValue=Collapsed}" />
             <!-- "Ask anything" about a finished meeting: outside the tab bodies, so the same on all three tabs. -->
-            <views:MeetingChatPanel x:Name="ChatPanel" Grid.Row="2" DataContext="{Binding Current.Chat}" Visibility="{Binding IsAvailable, Converter={StaticResource VisibleWhen}, FallbackValue=Collapsed}" />
-            <views:RecordingBar x:Name="RecordingBar" Grid.Row="3" />
+            <views:MeetingChatPanel x:Name="ChatPanel" Grid.Row="3" DataContext="{Binding Current.Chat}" Visibility="{Binding IsAvailable, Converter={StaticResource VisibleWhen}, FallbackValue=Collapsed}" />
+            <views:RecordingBar x:Name="RecordingBar" Grid.Row="4" />
           </Grid>
           <views:TodosView x:Name="Todos" DataContext="{Binding Todos}" Visibility="{Binding DataContext.DetailMode, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource EnumIs}, ConverterParameter=Todos}" />
           <views:MeetingPreviewView x:Name="Preview" DataContext="{Binding Preview}" Visibility="{Binding DataContext.DetailMode, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource EnumIs}, ConverterParameter=Preview}" />

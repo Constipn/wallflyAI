@@ -31,6 +31,8 @@ public partial class MainWindow : Window
         Root.SizeChanged += (_, _) => model.LayoutWidth = Root.ActualWidth;
         EditorHost.SizeChanged += (_, _) => ReportEditorLayout();
         Editor.HeaderChanged += ReportEditorLayout;
+        Attachments.SizeChanged += (_, _) => ReportAttachmentStripHeight();
+        Attachments.IsVisibleChanged += (_, _) => ReportAttachmentStripHeight();
         Detail.SizeChanged += (_, args) =>
         {
             var narrow = args.NewSize.Width < 560;
@@ -50,6 +52,7 @@ public partial class MainWindow : Window
     internal MeetingEditorView EditorView => Editor;
     internal LiveTranscriptBox TranscriptBoxView => TranscriptBox;
     internal RecordingBar RecordingBarView => RecordingBar;
+    internal AttachmentStrip AttachmentStripView => Attachments;
     internal MeetingListView ListView => List;
     internal FrameworkElement EditorArea => EditorHost;
 
@@ -83,7 +86,14 @@ public partial class MainWindow : Window
         List.SetCaptionBand(list && !detail);
     }
 
-    private void ReportEditorLayout() => ViewModel.Current?.SetLayout(EditorHost.ActualWidth, EditorHost.ActualHeight, Editor.HeaderHeight);
+    private void ReportEditorLayout()
+    {
+        ViewModel.Current?.SetLayout(EditorHost.ActualWidth, EditorHost.ActualHeight, Editor.HeaderHeight);
+        ReportAttachmentStripHeight();
+    }
+
+    /// <summary>The image strip's row is part of the editor's height budget (live transcript box, chat); 0 while it is collapsed.</summary>
+    private void ReportAttachmentStripHeight() => ViewModel.Current?.SetAttachmentStripHeight(Attachments.IsVisible ? Attachments.ActualHeight : 0);
 
     /// <summary>A click elsewhere in the window collapses the live transcript box (its toggle button is exempt).</summary>
     private void CollapseTranscriptOnOutsideClick(object sender, MouseButtonEventArgs args)
@@ -120,6 +130,9 @@ public partial class MainWindow : Window
             menu.Items.Add(Item(Strings.RedetectSpeakers, IconKind.Person, ViewModel.CanRedetectSpeakers(meeting.Id), () => ViewModel.RedetectSpeakers(meeting.Id)));
         if (ViewModel.ShowRedetectSpeakersOnDevice(meeting.Id))
             menu.Items.Add(Item(Strings.RedetectSpeakersOnDevice, IconKind.Person, ViewModel.CanRedetectSpeakers(meeting.Id), () => ViewModel.RedetectSpeakersOnDevice(meeting.Id)));
+        // The editor's own command, so the button under "Enhanced notes" and this entry never run twice.
+        if (ViewModel.Current is { } editor && editor.Id == meeting.Id)
+            menu.Items.Add(Item(Strings.RerunPostProcessing, IconKind.Refresh, editor.RerunPostProcessingCommand.CanExecute(null), () => editor.RerunPostProcessingCommand.Execute(null)));
         menu.Items.Add(new Separator());
         menu.Items.Add(Item(Strings.RenameMenu, IconKind.Rename, !busy, () => ViewModel.RenameMeeting(meeting.Id)));
         var delete = Item(Strings.DeleteMenu, IconKind.Delete, !busy, () => ViewModel.DeleteMeeting(meeting.Id));

@@ -60,7 +60,7 @@ public sealed class AppViewModel : ObservableObject, IDisposable
         StartRecordingCommand = new AsyncRelayCommand(StartRecordingAsync, () => current != null && CanStartRecording && !Recording.ShowGoToRecording);
         StopRecordingCommand = new AsyncRelayCommand(StopRecordingAsync, () => current != null && store.IsRecording && !store.IsStopping && !Recording.ShowGoToRecording);
         EnhanceCommand = new AsyncRelayCommand(() => store.EnhanceAsync(current!.Id),
-            () => current != null && current.HasTranscriptText && !store.Busy && store.EnhancementConfigurationIssue == null);
+            () => current != null && current.HasTranscriptText && !store.Busy && !store.IsRerunningPostProcessing(current.Id) && store.EnhancementConfigurationIssue == null);
         ToggleTranscriptCommand = new RelayCommand(() => current?.ToggleTranscriptBoxCommand.Execute(null));
         SelectTabCommand = new RelayCommand<string>(name => { if (Enum.TryParse<NoteTab>(name, out var tab)) current?.SelectTab(tab); });
         BackToPreviewCommand = new RelayCommand(() => { FocusMode = false; if (selectedID is Guid id) PreviewMeeting(id); });
@@ -76,7 +76,8 @@ public sealed class AppViewModel : ObservableObject, IDisposable
         DeleteFolderCommand = new RelayCommand<FolderRowViewModel>(row => { if (row?.FolderID is Guid id) DeleteFolder(id); }, row => !store.Busy);
         DismissErrorCommand = new RelayCommand(() => store.Error = "");
         ErrorActionCommand = new AsyncRelayCommand(ErrorActionAsync);
-        RetryTaskDetectionCommand = new AsyncRelayCommand<Guid?>(id => id is Guid value ? store.EnhanceAsync(value, tasksOnly: true) : Task.CompletedTask);
+        RetryTaskDetectionCommand = new AsyncRelayCommand<Guid?>(id => id is Guid value ? store.EnhanceAsync(value, tasksOnly: true) : Task.CompletedTask,
+            id => id is not Guid value || !store.IsRerunningPostProcessing(value));
 
         store.Updated += OnStoreUpdated;
         store.PropertyChanged += OnStorePropertyChanged;
@@ -613,7 +614,7 @@ public sealed class AppViewModel : ObservableObject, IDisposable
         NewNoteCommand.NotifyCanExecuteChanged(); StartRecordingCommand.NotifyCanExecuteChanged(); StopRecordingCommand.NotifyCanExecuteChanged();
         EnhanceCommand.NotifyCanExecuteChanged(); RenameSelectedCommand.NotifyCanExecuteChanged(); DeleteSelectedCommand.NotifyCanExecuteChanged();
         CreateFolderCommand.NotifyCanExecuteChanged(); EditFolderCommand.NotifyCanExecuteChanged(); DeleteFolderCommand.NotifyCanExecuteChanged();
-        ExportMarkdownCommand.NotifyCanExecuteChanged();
+        ExportMarkdownCommand.NotifyCanExecuteChanged(); RetryTaskDetectionCommand.NotifyCanExecuteChanged();
     }
 
     private void NotifyLayout()

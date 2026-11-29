@@ -104,7 +104,12 @@
             </RichTextBox.Template>
           </RichTextBox>
           <TextBlock Text="{Binding EnhancedFooter}" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,20,0,0" />
-          <Button Content="{x:Static app:Strings.EnhanceAgain}" Command="{Binding EnhanceAgainCommand}" FontSize="12" HorizontalAlignment="Left" Margin="0,14,0,0" />
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" Margin="0,14,0,0">
+            <Button Content="{x:Static app:Strings.EnhanceAgain}" Command="{Binding EnhanceAgainCommand}" FontSize="12" />
+            <Button Content="{x:Static app:Strings.RerunPostProcessing}" Command="{Binding RerunPostProcessingCommand}" FontSize="12" Margin="8,0,0,0"
+                    ToolTip="{x:Static app:Strings.RerunPostProcessingHint}" />
+            <TextBlock Text="{Binding RerunProgressText}" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="10,0,0,0" />
+          </StackPanel>
         </StackPanel>
       </ScrollViewer>
     </Grid>

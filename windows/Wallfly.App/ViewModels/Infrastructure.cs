@@ -156,7 +156,17 @@ public interface IDialogService
     void OpenFolder(string path);
     void OpenUri(string uri);
     void CopyText(string text);
+    /// <summary>
+    /// The images on the clipboard for Ctrl+V in "My notes": null when the clipboard holds text or no image (the text box
+    /// pastes as before); otherwise the readable images, possibly none when an image could not be read.
+    /// </summary>
+    IReadOnlyList<PastedImage>? ClipboardImages();
+    /// <summary>Shows an attached image large in a pop-up window (Esc or a click closes it).</summary>
+    void ShowImage(string path);
 }
+
+/// <summary>One image taken from the clipboard: the bytes to store and their format (".png", ".jpg", …).</summary>
+public sealed record PastedImage(byte[] Content, string Extension);
 
 /// <summary>
 /// Per-user UI state (macOS <c>@AppStorage</c>): kept in a folder next to the library pointer, never as a .json file in a

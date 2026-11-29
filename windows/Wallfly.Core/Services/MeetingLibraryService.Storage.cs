@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using Wallfly.Core.Persistence;
 using Wallfly.Core.Text;
@@ -18,6 +19,8 @@ public sealed partial class MeetingLibraryService
     private IReadOnlyDictionary<Guid, string> mirrorErrorsView = NoMirrorErrors;
     /// <summary>Meetings stopped while quitting: their post-recording steps run if the quit is called off.</summary>
     private readonly List<(Guid MeetingID, bool Complete)> deferredAfterStop = [];
+    /// <summary>The meeting whose "Run post-processing again" is going (one at a time); null otherwise.</summary>
+    private Guid? rerunningID;
 
     // ---- speakers (spec 5.3 – 5.5) -------------------------------------------------------------------------------
 
@@ -58,8 +61,77 @@ public sealed partial class MeetingLibraryService
         return queued;
     }
 
-    /// <summary>Completes once no step has queued or running work (tests, quit diagnostics).</summary>
+    /// <summary>Completes once no step has queued or running work (tests, quit diagnostics, "Run post-processing again").</summary>
     public Task WhenSpeakerMatchingIdle() => Task.WhenAll(hooks.PostRecordingSteps.Select(step => step.WhenIdle()));
+
+    /// <summary>"Run post-processing again" is going for the meeting (the speaker pass or the enhancement after it).</summary>
+    public bool IsRerunningPostProcessing(Guid meetingID) => rerunningID == meetingID;
+
+    /// <summary>Whether "Run post-processing again" can start now: the guards of "Enhance notes" (not busy, not quitting), one at a time.</summary>
+    public bool CanRerunPostProcessing(Guid meetingID) => !Busy && !closing && rerunningID == null && Find(meetingID) is not null;
+
+    /// <summary>
+    /// "Run post-processing again": the speaker pass ("Re-detect speakers"), then "Enhance notes" on the transcript as it
+    /// then is. Enhance also runs when the speaker pass cannot run (setting off, no audio) or ends failed or skipped.
+    /// </summary>
+    /// <remarks>
+    /// Waiting rule: the enhancement waits until the steps have no queued or running run (<see cref="WhenSpeakerMatchingIdle"/>),
+    /// never for a pass that only waits. A cloud pass that failed for a transient reason ends its run as Waiting (each further
+    /// attempt is a new run on a timer, up to the attempt cap, possibly hours later), and a run held back by a recording is
+    /// not a running run either: both mean "the speaker pass continues in the background", and the enhancement runs on the
+    /// transcript as it is. A recording that starts during the wait ends the rerun without enhancing (a recording holds the
+    /// pass back and may run for hours) and shows <see cref="CoreMessages.RerunNotEnhancedRecordingStarted"/>. Another
+    /// meeting's enhancement or a library move is waited for until the service is no longer busy, then the enhancement
+    /// runs. The enhance commands of the meeting are off while this runs, so nothing else enhances it meanwhile. Everything
+    /// runs on the UI thread between awaits; nothing blocks it.
+    /// </remarks>
+    public async Task RerunPostProcessingAsync(Guid meetingID)
+    {
+        if (!CanRerunPostProcessing(meetingID)) return;
+        rerunningID = meetingID;
+        Updated?.Invoke();
+        try
+        {
+            var queued = CanRedetectSpeakers(meetingID) && RedetectSpeakers(meetingID);
+            // A run already queued for the meeting (the pass after the stop) is waited for, not queued twice.
+            while (true)
+            {
+                if (Find(meetingID) is null) return;   // deleted meanwhile
+                if (IsRecordingAnything)
+                {
+                    Error = CoreMessages.RerunNotEnhancedRecordingStarted;
+                    return;
+                }
+                var idle = WhenSpeakerMatchingIdle();
+                var waitForPass = (queued || IsMatchingSpeakers(meetingID)) && !idle.IsCompleted;
+                // Not busy and no pass left: enhance. Each other round waits for an actual change, so the loop never spins.
+                if (!waitForPass && !Busy) break;
+                await BusyOrIdleAsync(waitForPass ? idle : null).ConfigureAwait(true);
+            }
+            await EnhanceAsync(meetingID).ConfigureAwait(true);
+        }
+        finally
+        {
+            rerunningID = null;
+            // Every end refreshes the views (the progress text, the enhance commands), also after the recording case.
+            Updated?.Invoke();
+        }
+    }
+
+    private bool IsRecordingAnything => IsRecording || IsStarting || IsStopping;
+
+    /// <summary>Completes when <paramref name="idle"/> (if any) does or when <see cref="Busy"/> changes.</summary>
+    private async Task BusyOrIdleAsync(Task? idle)
+    {
+        var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void BusyChanged(object? sender, PropertyChangedEventArgs args)
+        {
+            if (args.PropertyName == nameof(Busy)) changed.TrySetResult();
+        }
+        PropertyChanged += BusyChanged;
+        try { await (idle == null ? changed.Task : Task.WhenAny(idle, changed.Task)).ConfigureAwait(true); }
+        finally { PropertyChanged -= BusyChanged; }
+    }
 
     private bool IsRecordingMeeting(Guid meetingID) => (IsRecording || IsStarting || IsStopping) && ActiveID == meetingID;
 

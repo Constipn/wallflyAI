@@ -104,6 +104,14 @@ public static class CoreMessages
     // Audio retention (spec 8)
     public static string AudioDeletionFailed(string reason) => $"Audio could not be deleted automatically: {reason}. Try again under Storage.";
 
+    // Image attachments (Windows addition)
+    public const string AttachmentTooLarge = "The image is larger than 50 MB and was not attached.";
+    public const string AttachmentEmpty = "The image is empty.";
+    public const string AttachmentFormatUnsupported = "This image format is not supported.";
+    public const string AttachmentOutsideFolder = "The image is outside the meeting's image folder and was not deleted.";
+    public static string AttachmentNotSaved(string reason) => $"The image could not be attached: {reason}";
+    public static string AttachmentNotRemoved(string reason) => $"The image could not be removed: {reason}";
+
     // Library location (spec 8)
     public const string LibraryMoved = "Meeting library moved";
     public const string LibraryMoveWhileBusy = "Please wait until the recording, AI processing and speaker matching have finished.";
@@ -133,6 +141,7 @@ public static class CoreMessages
 
     // Enhancement
     public const string NoTranscriptText = "There is no transcript text yet. Your original notes stay saved.";
+    public const string RerunNotEnhancedRecordingStarted = "The notes were not enhanced because a recording started. Run post-processing again after it has ended.";
     public const string EnhancementKeyMissing = "Add an OpenAI key in Settings.";
     public const string LookingForTasks = "Looking for agreed tasks …";
     public const string TaskExtractionFailed = "Task extraction failed. Existing tasks are kept; retry it under To-dos.";

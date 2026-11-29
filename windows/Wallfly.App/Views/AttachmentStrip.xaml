@@ -1,0 +1,55 @@
+<UserControl x:Class="Wallfly.App.Views.AttachmentStrip"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:app="clr-namespace:Wallfly.App"
+             xmlns:controls="clr-namespace:Wallfly.App.Controls">
+  <UserControl.Resources>
+    <controls:ThumbnailSource x:Key="Thumbnail" />
+  </UserControl.Resources>
+  <!-- The images pasted into "My notes": one row of thumbnails below the editor, the same on every tab. A click opens an
+       image large, the context menu removes it. There is deliberately no "add" button: Ctrl+V in "My notes" adds. -->
+  <Grid x:Name="Root" Margin="38,8,38,0">
+    <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" Focusable="False"
+                  AutomationProperties.Name="{x:Static app:Strings.AttachmentsName}">
+      <ItemsControl x:Name="Items" ItemsSource="{Binding Attachments}" Focusable="False">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate><StackPanel Orientation="Horizontal" /></ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+        <ItemsControl.ItemTemplate>
+          <DataTemplate>
+            <Grid Margin="0,6,8,6">
+              <Button Style="{StaticResource PlainButton}" Padding="2" HorizontalContentAlignment="Center"
+                      Command="{Binding DataContext.OpenAttachmentCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}" CommandParameter="{Binding}"
+                      ToolTip="{x:Static app:Strings.OpenImage}" AutomationProperties.Name="{Binding Name}" ContextMenuOpening="Thumbnail_ContextMenuOpening">
+                <Button.ContextMenu><ContextMenu /></Button.ContextMenu>
+                <Border Height="64" MinWidth="64" MaxWidth="168" CornerRadius="6" BorderThickness="1" BorderBrush="{StaticResource Line}" Background="{StaticResource Sidebar}" Padding="1">
+                  <Image Source="{Binding FilePath, Converter={StaticResource Thumbnail}}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" />
+                </Border>
+              </Button>
+              <!-- The small x on the top right corner removes the image (asks first, like the context menu). -->
+              <Button HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-5,-5,0" Width="18" Height="18" Cursor="Hand" Focusable="False"
+                      Command="{Binding DataContext.RemoveAttachmentCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}" CommandParameter="{Binding}"
+                      ToolTip="{x:Static app:Strings.RemoveImageMenu}" AutomationProperties.Name="{x:Static app:Strings.RemoveImageMenu}">
+                <Button.Template>
+                  <ControlTemplate TargetType="Button">
+                    <Border x:Name="Circle" CornerRadius="9" Background="{StaticResource Paper}" BorderBrush="{StaticResource Line}" BorderThickness="1">
+                      <Path x:Name="Cross" Data="M0,0 L7,7 M7,0 L0,7" Stroke="{StaticResource Muted}" StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                            HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <ControlTemplate.Triggers>
+                      <Trigger Property="IsMouseOver" Value="True">
+                        <Setter TargetName="Circle" Property="Background" Value="{StaticResource Accent}" />
+                        <Setter TargetName="Circle" Property="BorderBrush" Value="{StaticResource Accent}" />
+                        <Setter TargetName="Cross" Property="Stroke" Value="White" />
+                      </Trigger>
+                    </ControlTemplate.Triggers>
+                  </ControlTemplate>
+                </Button.Template>
+              </Button>
+            </Grid>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </ScrollViewer>
+  </Grid>
+</UserControl>

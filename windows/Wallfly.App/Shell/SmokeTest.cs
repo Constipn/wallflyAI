@@ -111,6 +111,29 @@ internal sealed class SmokeTest(AppShell shell)
             dialogs.Calls.Clear();
             app.Current.Transcript.CopyCommand.Execute(null);
             Check(dialogs.Clipboard.Contains(Strings.InterimMarker, StringComparison.Ordinal) && dialogs.Clipboard.Contains("Anna", StringComparison.Ordinal), "Copy transcript");
+
+            // Images pasted into "My notes" (Ctrl+V): a thumbnail strip below the editor on every tab, no text in the notes;
+            // a click opens the image large, "Remove image…" removes it after asking.
+            app.SelectTabCommand.Execute("Notes");
+            await Idle();
+            var notesBefore = review.Notes;
+            dialogs.ClipboardImageAnswer = [new PastedImage(SmokeImage(), ".png")];
+            System.Windows.Input.ApplicationCommands.Paste.Execute(null, window.EditorView.Notes);
+            dialogs.ClipboardImageAnswer = null;
+            await Idle();
+            Check(app.Current!.Attachments.Count == 1 && window.AttachmentStripView.IsVisible && review.Notes == notesBefore, "Ctrl+V of an image in 'My notes' adds a thumbnail and no text");
+            app.SelectTabCommand.Execute("Enhanced");
+            await Idle();
+            Check(window.AttachmentStripView.IsVisible, "The image strip stays visible on 'Enhanced notes'");
+            await Shot("06a-editor-image-strip");
+            var thumbnail = app.Current.Attachments[0];
+            app.Current.OpenAttachmentCommand.Execute(thumbnail);
+            Check(dialogs.Calls.Contains("image:" + thumbnail.FilePath), "A click on a thumbnail opens the image");
+            app.Current.RemoveAttachmentCommand.Execute(thumbnail);
+            await Idle();
+            Check(app.Current.Attachments.Count == 0 && !window.AttachmentStripView.IsVisible && !File.Exists(thumbnail.FilePath), "'Remove image…' removes the image after asking");
+            app.SelectTabCommand.Execute("Transcript");
+            await Idle();
             await RunSpeakersAsync(review);
 
             // Enhancement: progress, locked notes, automatic switch to "Enhanced notes".
@@ -126,6 +149,9 @@ internal sealed class SmokeTest(AppShell shell)
             await WaitFor(() => !store.Busy, "enhancement end");
             await Idle();
             Check(app.Current.CurrentTab == NoteTab.Enhanced && example.EnhancedNotes.Length > 0 && app.Current.EnhanceButtonText == Strings.EnhanceAgain, "After enhancing the editor shows 'Enhanced notes'");
+            Check(Find<Button>(window.EditorView, button => button.IsVisible && Equals(button.Content, Strings.RerunPostProcessing) && button.Command == app.Current.RerunPostProcessingCommand) != null
+                && Find<Button>(window.EditorView, button => button.IsVisible && Equals(button.Content, Strings.EnhanceAgain)) != null,
+                "'Run post-processing again' is offered beside 'Enhance again'");
             shell.SmokeProvider.DelayMilliseconds = 0;
 
             // A failed enhancement keeps the result and shows the banner with exactly one action ("Try again").
@@ -475,6 +501,8 @@ internal sealed class SmokeTest(AppShell shell)
         await Idle();
         var redetect = more.Items.OfType<MenuItem>().First(item => Equals(item.Header, Strings.RedetectSpeakers));
         Check(redetect.IsEnabled, "'Re-detect speakers' menu entry enabled");
+        var rerun = more.Items.OfType<MenuItem>().FirstOrDefault(item => Equals(item.Header, Strings.RerunPostProcessing));
+        Check(rerun is { IsEnabled: true }, "'Run post-processing again' menu entry enabled");
         await Shot("06e-more-menu-redetect", overlay: more);
         redetect.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         more.IsOpen = false;
@@ -579,6 +607,25 @@ internal sealed class SmokeTest(AppShell shell)
         catalog.Folders.Add(folder);
         if (!store.CommitCatalog(catalog)) throw new InvalidOperationException("Folder could not be saved");
         return folder;
+    }
+
+    /// <summary>A small screenshot-like PNG (a blue band over grey) for the image strip.</summary>
+    private static byte[] SmokeImage()
+    {
+        const int width = 320, height = 180, stride = width * 4;
+        var pixels = new byte[stride * height];
+        for (var y = 0; y < height; y++)
+            for (var x = 0; x < width; x++)
+            {
+                var index = y * stride + x * 4;
+                var band = y < 40;
+                pixels[index] = (byte)(band ? 136 : 238); pixels[index + 1] = (byte)(band ? 93 : 236); pixels[index + 2] = (byte)(band ? 34 : 232);
+            }
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgr32, null, pixels, stride)));
+        using var stream = new MemoryStream();
+        encoder.Save(stream);
+        return stream.ToArray();
     }
 
     private static Meeting AddReviewMeeting(MeetingLibraryService store)

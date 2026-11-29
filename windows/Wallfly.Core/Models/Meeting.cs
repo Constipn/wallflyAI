@@ -10,7 +10,8 @@ namespace Wallfly.Core;
 /// <summary>
 /// One meeting file. The field set and the JSON shape follow the macOS 1.13.0 <c>Meeting</c> struct
 /// (camelCase, optional fields omitted when null, Apple reference dates, uppercase UUIDs); Windows
-/// adds <see cref="SchemaVersion"/>, <see cref="ProcessingErrors"/>, <see cref="RecordingSessions"/> and <see cref="Chat"/>. Unknown fields of other
+/// adds <see cref="SchemaVersion"/>, <see cref="ProcessingErrors"/>, <see cref="RecordingSessions"/>, <see cref="Chat"/> and
+/// <see cref="Attachments"/>. Unknown fields of other
 /// writers survive a load/save cycle through <see cref="AdditionalData"/>.
 /// </summary>
 public sealed class Meeting : Observable
@@ -70,6 +71,12 @@ public sealed class Meeting : Observable
     /// Mac-written meeting gains no key on save.
     /// </summary>
     public List<ChatMessage>? Chat { get; set; }
+    /// <summary>
+    /// Windows addition: the images pasted into "My notes", oldest first (metadata only, the files live in
+    /// <c>Attachments\&lt;MeetingID&gt;\</c>); absent until the first image, so a Mac-written meeting gains no key on save.
+    /// Never part of <see cref="TranscriptText"/>, the enhancement input or the chat input.
+    /// </summary>
+    public List<MeetingAttachment>? Attachments { get; set; }
     [JsonExtensionData] public Dictionary<string, JsonElement>? AdditionalData { get; set; }
 
     /// <summary>Convenience view of <see cref="AudioTranscriptionComplete"/>; a fresh note is never incomplete.</summary>

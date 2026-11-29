@@ -10,7 +10,7 @@ public sealed record LoadFailure(string FileName, string Message);
 /// <summary>
 /// The meeting library on disk. Writes are atomic (temporary file, then <c>File.Replace</c>), a
 /// corrupt meeting file is isolated instead of failing the whole load (the known macOS release
-/// blocker), and deletion only ever touches <c>Audio\&lt;MeetingID&gt;\</c>.
+/// blocker), and deletion only ever touches <c>Audio\&lt;MeetingID&gt;\</c> and <c>Attachments\&lt;MeetingID&gt;\</c>.
 /// </summary>
 public class MeetingLibrary
 {
@@ -114,9 +114,16 @@ public class MeetingLibrary
 
     public void SaveFolders(FolderCatalog catalog) => AtomicWrite(Path.Combine(Root, "Library", "folders.json"), Encode(catalog));
 
-    /// <summary>Removes a meeting with its own audio folder. Stored audio paths are never followed.</summary>
+    /// <summary>
+    /// Removes a meeting with its own image and audio folders. Stored audio paths are never followed. The images go first:
+    /// if one cannot be deleted, nothing else of the meeting is touched.
+    /// </summary>
     public void Delete(Meeting meeting)
     {
+        var attachmentsRoot = Path.Combine(Root, AttachmentsFolder) + Path.DirectorySeparatorChar;
+        var attachments = Path.GetFullPath(Path.Combine(attachmentsRoot, meeting.Id.ToString("D")));
+        if (!attachments.StartsWith(attachmentsRoot, StringComparison.OrdinalIgnoreCase)) throw new IOException(CoreMessages.AttachmentOutsideFolder);
+        if (Directory.Exists(attachments)) Directory.Delete(attachments, true);
         var audioRoot = Path.Combine(Root, "Audio") + Path.DirectorySeparatorChar;
         var audio = Path.GetFullPath(Path.Combine(audioRoot, meeting.Id.ToString("D")));
         if (!audio.StartsWith(audioRoot, StringComparison.OrdinalIgnoreCase)) throw new IOException(CoreMessages.AudioOutsideArchive);
@@ -144,6 +151,79 @@ public class MeetingLibrary
         if (Directory.Exists(file) || info.LinkTarget != null || info.Attributes.HasFlag(FileAttributes.ReparsePoint))
             throw new IOException(CoreMessages.AudioOutsideArchive);
         File.Delete(file);
+    }
+
+    // ---- image attachments (Windows addition) ----------------------------------------------------------------------
+
+    /// <summary>The library folder that holds one <c>&lt;MeetingID&gt;</c> folder of pasted images per meeting.</summary>
+    public const string AttachmentsFolder = "Attachments";
+
+    /// <summary>The largest image a meeting accepts (50 MB); images are stored as they are, never downscaled.</summary>
+    public const int MaxAttachmentBytes = 50 * 1024 * 1024;
+
+    /// <summary>
+    /// Image formats an attachment may have: PNG (a pasted bitmap is saved as PNG) and the formats of a pasted image file,
+    /// which is kept unchanged.
+    /// </summary>
+    public static readonly IReadOnlyList<string> AttachmentExtensions = [".png", ".jpg", ".jpeg", ".gif", ".bmp"];
+
+    /// <summary>The meeting's image folder (<c>Attachments\&lt;MeetingID&gt;</c>); not created.</summary>
+    public string AttachmentDirectory(Guid meetingID) => Path.Combine(Root, AttachmentsFolder, meetingID.ToString("D"));
+
+    /// <summary>
+    /// Writes one image into the meeting's image folder under a new unique name and returns its metadata (the caller adds it
+    /// to <see cref="Meeting.Attachments"/> and saves the meeting).
+    /// </summary>
+    /// <exception cref="ArgumentException">An empty image or a format outside <see cref="AttachmentExtensions"/>.</exception>
+    public MeetingAttachment AddAttachment(Guid meetingID, byte[] content, string extension, DateTimeOffset addedAt)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        if (content.Length == 0) throw new ArgumentException(CoreMessages.AttachmentEmpty, nameof(content));
+        var normalized = (extension ?? "").Trim().ToLowerInvariant();
+        if (!normalized.StartsWith('.')) normalized = "." + normalized;
+        if (!AttachmentExtensions.Contains(normalized, StringComparer.Ordinal)) throw new ArgumentException(CoreMessages.AttachmentFormatUnsupported, nameof(extension));
+        var attachment = new MeetingAttachment { AddedAt = addedAt };
+        attachment.FileName = attachment.Id.ToString("D") + normalized;
+        var directory = AttachmentDirectory(meetingID);
+        Directory.CreateDirectory(directory);
+        AtomicWrite(Path.Combine(directory, attachment.FileName), content);
+        return attachment;
+    }
+
+    /// <summary>
+    /// Absolute path of a stored attachment file name: only a bare name of an image format directly inside the meeting's
+    /// image folder; null for anything else (a path, another folder, another format).
+    /// </summary>
+    public string? AttachmentPath(Guid meetingID, string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName) || fileName != Path.GetFileName(fileName)
+            || !AttachmentExtensions.Contains(Path.GetExtension(fileName), StringComparer.OrdinalIgnoreCase)) return null;
+        try
+        {
+            var directory = Path.GetFullPath(AttachmentDirectory(meetingID));
+            var file = Path.GetFullPath(Path.Combine(directory, fileName));
+            return string.Equals(Path.GetDirectoryName(file), directory, StringComparison.OrdinalIgnoreCase) ? file : null;
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
+    }
+
+    /// <summary>
+    /// Deletes one image, only inside this meeting's image folder, only an image format and never a link (as
+    /// <see cref="RemoveAudioFile"/>). A file that is already gone counts as deleted; an emptied folder is removed too.
+    /// </summary>
+    public void RemoveAttachment(Guid meetingID, string fileName)
+    {
+        var file = AttachmentPath(meetingID, fileName) ?? throw new IOException(CoreMessages.AttachmentOutsideFolder);
+        var info = new FileInfo(file);
+        if (info.Exists || Directory.Exists(file))
+        {
+            if (Directory.Exists(file) || info.LinkTarget != null || info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException(CoreMessages.AttachmentOutsideFolder);
+            File.Delete(file);
+        }
+        var directory = AttachmentDirectory(meetingID);
+        try { if (Directory.Exists(directory) && !Directory.EnumerateFileSystemEntries(directory).Any()) Directory.Delete(directory); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { /* an empty folder is harmless */ }
     }
 
     /// <summary>Whether two stored audio values name the same file of this library.</summary>

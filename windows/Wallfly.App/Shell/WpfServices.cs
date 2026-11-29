@@ -177,6 +177,37 @@ public sealed class WpfDialogService : IDialogService
         catch (System.Runtime.InteropServices.ExternalException) { /* the clipboard is held by another process; nothing to report */ }
     }
 
+    public IReadOnlyList<PastedImage>? ClipboardImages()
+    {
+        try { return Clipboard.GetDataObject() is { } data ? ClipboardImageReader.Read(data) : null; }
+        catch (System.Runtime.InteropServices.ExternalException) { return null; }   // held by another process: the text box tries itself
+    }
+
+    public void ShowImage(string path)
+    {
+        // Decoded no larger than the working area in device pixels: a huge picture is not held in memory at full size.
+        var dpi = Application.Current?.MainWindow is { } main ? System.Windows.Media.VisualTreeHelper.GetDpi(main) : new DpiScale(1, 1);
+        var fit = (SystemParameters.WorkArea.Width * dpi.DpiScaleX, SystemParameters.WorkArea.Height * dpi.DpiScaleY);
+        if (Controls.ImageFiles.TryLoad(path, fitWithin: fit) is not { } image)
+        {
+            Inform(Strings.ImageViewerName, Strings.ImageCannotOpen);
+            return;
+        }
+        var viewer = Owned(new ImageViewerWindow(image));
+        // A dimmed layer over the main window with the image in its middle; without a visible owner most of the screen.
+        if (viewer.Owner is { } parent && parent.WindowState != WindowState.Minimized)
+        {
+            viewer.Width = Math.Max(320, parent.ActualWidth);
+            viewer.Height = Math.Max(240, parent.ActualHeight);
+        }
+        else
+        {
+            viewer.Width = SystemParameters.WorkArea.Width * .85;
+            viewer.Height = SystemParameters.WorkArea.Height * .85;
+        }
+        viewer.ShowDialog();
+    }
+
     private static void Start(string file, string? arguments)
     {
         try { Process.Start(new ProcessStartInfo(file, arguments ?? "") { UseShellExecute = true })?.Dispose(); }

@@ -101,6 +101,20 @@ public static class Strings
     public static string NotesPlaceholder => Get(nameof(NotesPlaceholder));
     public static string EnhanceNotes => Get(nameof(EnhanceNotes));
     public static string EnhanceAgain => Get(nameof(EnhanceAgain));
+    public static string RerunPostProcessing => Get(nameof(RerunPostProcessing));
+    public static string RerunPostProcessingHint => Get(nameof(RerunPostProcessingHint));
+    // Images pasted into "My notes" (Windows addition)
+    public static string AttachmentsName => Get(nameof(AttachmentsName));
+    public static string OpenImage => Get(nameof(OpenImage));
+    public static string ImageNumber => Get(nameof(ImageNumber));
+    public static string RemoveImageMenu => Get(nameof(RemoveImageMenu));
+    public static string RemoveImageQuestion => Get(nameof(RemoveImageQuestion));
+    public static string RemoveImageDetail => Get(nameof(RemoveImageDetail));
+    public static string RemoveImageConfirm => Get(nameof(RemoveImageConfirm));
+    public static string ImageViewerName => Get(nameof(ImageViewerName));
+    public static string ImageViewerHint => Get(nameof(ImageViewerHint));
+    public static string ImageNotReadable => Get(nameof(ImageNotReadable));
+    public static string ImageCannotOpen => Get(nameof(ImageCannotOpen));
     public static string SetUpEnhancement => Get(nameof(SetUpEnhancement));
     public static string EnhanceNotesHint => Get(nameof(EnhanceNotesHint));
     public static string EnhancingNotes => Get(nameof(EnhancingNotes));

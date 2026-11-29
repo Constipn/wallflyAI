@@ -1,0 +1,14 @@
+<Window x:Class="Wallfly.App.Dialogs.ImageViewerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:app="clr-namespace:Wallfly.App"
+        WindowStyle="None" AllowsTransparency="True" ResizeMode="NoResize" ShowInTaskbar="False" WindowStartupLocation="CenterOwner"
+        Background="#E6181A1D" UseLayoutRounding="True" SnapsToDevicePixels="True" Cursor="Hand"
+        FontFamily="{StaticResource UiFont}" Title="{x:Static app:Strings.ImageViewerName}">
+  <!-- An attached image, large: fitted into the window, never enlarged beyond its own size. Esc or any click closes. -->
+  <Grid>
+    <Image x:Name="Picture" Stretch="Uniform" StretchDirection="DownOnly" Margin="40,40,40,48" RenderOptions.BitmapScalingMode="HighQuality"
+           AutomationProperties.Name="{x:Static app:Strings.ImageViewerName}" />
+    <TextBlock Text="{x:Static app:Strings.ImageViewerHint}" FontSize="12" Foreground="#CCFFFFFF" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,16" />
+  </Grid>
+</Window>

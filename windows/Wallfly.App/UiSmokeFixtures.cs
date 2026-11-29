@@ -72,6 +72,10 @@ internal sealed class SmokeDialogService(string root) : IDialogService
     public void OpenFolder(string path) => Calls.Add("open:" + path);
     public void OpenUri(string uri) => Calls.Add("uri:" + uri);
     public void CopyText(string text) { Calls.Add("copy"); Clipboard = text; }
+    /// <summary>The images the next Ctrl+V in "My notes" finds; null: text or nothing (the text box pastes as usual).</summary>
+    public IReadOnlyList<PastedImage>? ClipboardImageAnswer { get; set; }
+    public IReadOnlyList<PastedImage>? ClipboardImages() { Calls.Add("clipboard-images"); return ClipboardImageAnswer; }
+    public void ShowImage(string path) => Calls.Add("image:" + path);
 }
 
 /// <summary>
