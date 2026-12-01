@@ -104,6 +104,52 @@ extension Meeting {
         acousticSpeakers = speakers.sorted { $0.id < $1.id }
     }
 
+    /// Share of mutual time overlap a manual binding needs to move to an identity of a new run.
+    static let bindingCarryShare = 0.5
+
+    /// Keeps names the user gave to voices across a new run, whose identity numbers mean nothing.
+    /// Words that show such a name become manual words; the binding moves to the new identity only when the
+    /// old and the new identity overlap in time for at least half of each other's speech. `next == nil`
+    /// (a run without identities) drops the bindings; the pinned words keep their names. Call before
+    /// `applyAcousticFusion` with the new segments.
+    mutating func preserveManualBindings(previous: [AcousticSegment]?, next: [AcousticSegment]?) {
+        let known = Set((participants ?? []).map(\.id))
+        let bindings = (acousticSpeakers ?? []).filter { $0.bindingSource == .manual && $0.participantID.map(known.contains) == true }
+        guard !bindings.isEmpty else { return }
+        for segmentIndex in transcript.indices where transcript[segmentIndex].speaker == .others {
+            for wordIndex in (transcript[segmentIndex].words ?? []).indices {
+                let word = transcript[segmentIndex].words![wordIndex]
+                guard word.start.isFinite, word.end.isFinite, word.attribution != .manual, let voice = word.acousticSpeaker,
+                      bindings.contains(where: { $0.id == voice && $0.participantID == word.participantID }) else { continue }
+                transcript[segmentIndex].words![wordIndex].attribution = .manual
+            }
+        }
+        func length(_ segments: [AcousticSegment]) -> TimeInterval { segments.reduce(0) { $0 + max(0, $1.end - $1.start) } }
+        let old = previous ?? [], new = next ?? []
+        let newIDs = Set(new.map(\.speaker)).sorted()
+        var carried: [Int: (participant: UUID, overlap: TimeInterval)] = [:]
+        for binding in bindings {
+            let own = old.filter { $0.speaker == binding.id }
+            let total = length(own)
+            guard total > 0, let participant = binding.participantID else { continue }
+            var best: (id: Int, overlap: TimeInterval, length: TimeInterval)?
+            for id in newIDs {
+                let theirs = new.filter { $0.speaker == id }
+                let overlap = own.reduce(0.0) { sum, a in sum + theirs.reduce(0.0) { $0 + max(0, min(a.end, $1.end) - max(a.start, $1.start)) } }
+                if overlap > (best?.overlap ?? 0) { best = (id, overlap, length(theirs)) }
+            }
+            guard let best, best.overlap > 0, best.overlap >= Self.bindingCarryShare * total,
+                  best.overlap >= Self.bindingCarryShare * best.length else { continue }
+            if let existing = carried[best.id], existing.overlap >= best.overlap { continue }
+            carried[best.id] = (participant, best.overlap)
+        }
+        let kept = (acousticSpeakers ?? []).filter { $0.bindingSource != .manual && carried[$0.id] == nil }
+        let moved = carried.map { AcousticSpeaker(id: $0.key, speechSeconds: 0, wordCount: 0, participantID: $0.value.participant,
+                                                  bindingSource: .manual, suppressed: false) }
+        let speakers = (kept + moved).sorted { $0.id < $1.id }
+        acousticSpeakers = speakers.isEmpty ? nil : speakers
+    }
+
     /// Renaming a "Speaker k" binds its acoustic identity to a person manually. An existing participant with
     /// the same name (ignoring case and surrounding spaces) takes over the identity and the synthetic record is
     /// removed; otherwise the record itself becomes an ordinary, user-named participant. Returns false when

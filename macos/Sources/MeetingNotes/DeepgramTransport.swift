@@ -77,15 +77,36 @@ final class DeepgramWebSocket: NSObject, DeepgramTransport, URLSessionWebSocketD
 }
 
 enum DeepgramConfiguration {
-    static func request(key: String, locale: Locale) -> URLRequest {
+    /// Languages the recognizer is biased towards when it detects the language itself.
+    static let hintLanguages = ["de", "en"]
+
+    static func language(for locale: Locale) -> String {
         let code = locale.language.languageCode?.identifier
-        let language = code == "de" ? "de" : code == "en" ? "en" : "multi"
+        return code == "de" ? "de" : code == "en" ? "en" : "multi"
+    }
+    /// Hints only apply to automatic language detection.
+    static func hintCount(for locale: Locale, languageHints: Bool = true) -> Int {
+        languageHints && language(for: locale) == "multi" ? hintLanguages.count : 0
+    }
+    /// Without keyterms and hints this is the plain streaming contract.
+    static func request(key: String, locale: Locale, keyterms: [String] = [], languageHints: Bool = true) -> URLRequest {
+        let language = language(for: locale)
+        var items = [("model", "nova-3"), ("encoding", "linear16"), ("sample_rate", "16000"), ("channels", "1"),
+                     ("interim_results", "true"), ("smart_format", "true"), ("language", language), ("endpointing", "100")]
+        if hintCount(for: locale, languageHints: languageHints) > 0 { items += hintLanguages.map { ("language_hint", $0) } }
+        items += keyterms.map { ("keyterm", $0) }
+        // Sorted by name; repeated names keep their order, which is the keyterm priority.
+        let query = items.enumerated().sorted { ($0.element.0, $0.offset) < ($1.element.0, $1.offset) }
+            .map { $0.element.0 + "=" + escape($0.element.1) }.joined(separator: "&")
         var url = URLComponents(string: "wss://api.deepgram.com/v1/listen")!
-        url.queryItems = ["model": "nova-3", "encoding": "linear16", "sample_rate": "16000", "channels": "1",
-                          "interim_results": "true", "smart_format": "true", "language": language,
-                          "endpointing": "100"].sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        url.percentEncodedQuery = query
         var request = URLRequest(url: url.url!)
         request.setValue("Token " + key.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "Authorization")
         return request
     }
+    /// RFC 3986: only unreserved characters stay literal, so names with "&", "+" or "#" survive as values.
+    static func escape(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: unreserved) ?? ""
+    }
+    private static let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 }

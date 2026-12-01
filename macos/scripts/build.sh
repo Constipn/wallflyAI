@@ -72,7 +72,7 @@ app=pathlib.Path(sys.argv[1])
 info={
  'CFBundleName':'Wallfly','CFBundleDisplayName':'Wallfly',
  'CFBundleIdentifier':'io.github.constipn.wallfly','CFBundleExecutable':'MeetingNotes',
- 'CFBundlePackageType':'APPL','CFBundleDevelopmentRegion':'en','CFBundleLocalizations':['en'],'CFBundleShortVersionString':'1.14.0','CFBundleVersion':'32',
+ 'CFBundlePackageType':'APPL','CFBundleDevelopmentRegion':'en','CFBundleLocalizations':['en'],'CFBundleShortVersionString':'1.15.0','CFBundleVersion':'33',
  'CFBundleIconFile':'MeetingNotes.icns',
  'LSMinimumSystemVersion':'26.0','NSHighResolutionCapable':True,
  'LSApplicationCategoryType':'public.app-category.productivity',
@@ -90,7 +90,7 @@ with (helper/'Contents/Info.plist').open('wb') as f:
  plistlib.dump({
   'CFBundleName':'Wallfly Detector','CFBundleDisplayName':'Wallfly Detector',
   'CFBundleIdentifier':'io.github.constipn.wallfly.detector','CFBundleExecutable':'MeetingNotesDetector',
-  'CFBundlePackageType':'APPL','CFBundleDevelopmentRegion':'en','CFBundleLocalizations':['en'],'CFBundleShortVersionString':'1.10.3','CFBundleVersion':'28',
+  'CFBundlePackageType':'APPL','CFBundleDevelopmentRegion':'en','CFBundleLocalizations':['en'],'CFBundleShortVersionString':'1.11.0','CFBundleVersion':'29',
   'CFBundleIconFile':'MeetingNotes.icns','LSMinimumSystemVersion':'26.0',
   'LSUIElement':True,'NSHighResolutionCapable':True,
   'NSAccessibilityUsageDescription':'Detects active Teams calls and offers to open Wallfly. Chat and meeting text is not read.'

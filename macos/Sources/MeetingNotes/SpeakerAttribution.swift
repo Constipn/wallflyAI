@@ -365,7 +365,6 @@ struct TeamsAttributionSession {
     private var participantIDs: [String: UUID] = [:]
     private var observedNames: [UUID: String] = [:]
     private var stableParticipantKeys: [UUID: String] = [:]
-    private var ambiguousNames = Set<String>()
     private var contextID: String?
     private var contextBoundaries: [TimeInterval] = []
 
@@ -447,54 +446,42 @@ struct TeamsAttributionSession {
         let newContext = observation.contextID ?? observation.surfaceID
         let changedContext = contextID != nil && newContext != nil && contextID != newContext
         if changedContext {
-            participantIDs.removeAll(); observedNames.removeAll(); stableParticipantKeys.removeAll(); ambiguousNames.removeAll()
+            participantIDs.removeAll(); observedNames.removeAll(); stableParticipantKeys.removeAll()
             contextBoundaries.append(rawOffset)
         }
         if let newContext { contextID = newContext }
         lastObservation = observation; latestOffset = rawOffset
+        // A participant is one person per normalized name: tile elements are replaced on every layout change, and
+        // the same person can show two tiles (gallery and stage). Only two different stable keys separate a name.
         let remote = observation.participants.filter { !$0.isSelf && !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        let nameCounts = Dictionary(grouping: remote, by: { Self.normalized($0.name) })
-        for (name, matches) in nameCounts where matches.count > 1 { ambiguousNames.insert(name) }
         let stableCounts = Dictionary(grouping: remote.compactMap(\.stableKey), by: { $0 })
+        func uniqueStable(_ observed: TeamsObservedParticipant) -> String? { observed.stableKey.flatMap { stableCounts[$0]?.count == 1 ? $0 : nil } }
+        // Tiles with a stable key go first, so a second tile of the same name joins that person.
+        let ordered = remote.filter { uniqueStable($0) != nil } + remote.filter { uniqueStable($0) == nil }
         var candidates: [UUID] = []
-        var used = Set<UUID>()
-        for observed in remote {
-            let stableKey = observed.stableKey.flatMap { stableCounts[$0]?.count == 1 ? $0 : nil }
-            let key = stableKey.map { "stable/\($0)" } ?? "element/\(observed.key)"
-            let sourceKey = "\(contextID ?? "unknown")/\(key)"
-            let participantID: UUID
-            if let existing = participantIDs[sourceKey] { participantID = existing }
-            else {
-                let name = Self.normalized(observed.name)
-                let matches = observedNames.filter {
-                    guard $0.value == name, !used.contains($0.key) else { return false }
-                    // A name can reconnect a transient AX element after a layout change.
-                    // It cannot override evidence that two stable identities differ.
-                    return stableKey == nil || stableParticipantKeys[$0.key] == nil || stableParticipantKeys[$0.key] == stableKey
-                }.map(\.key)
-                if !ambiguousNames.contains(name), nameCounts[name]?.count == 1, matches.count == 1 {
-                    participantID = matches[0]
-                } else {
-                    let participant = participants.first { $0.sourceKey == sourceKey && $0.sessionID == id } ??
-                        MeetingParticipant(name: observed.name, sourceKey: sourceKey, sessionID: id, colorIndex: participants.count)
-                    if !participants.contains(where: { $0.id == participant.id }) { participants.append(participant) }
-                    participantID = participant.id
-                }
-                participantIDs[sourceKey] = participantID
+        var unresolvedActive = false
+        for observed in ordered {
+            let name = Self.normalized(observed.name)
+            let stableKey = uniqueStable(observed)
+            let resolved = stableKey.map { resolveStable(name: name, stableKey: $0, observedName: observed.name, participants: &participants) }
+                ?? resolveByName(name, observedName: observed.name, participants: &participants)
+            guard let participantID = resolved else {
+                if observed.active { unresolvedActive = true }
+                continue
             }
-            if let previousName = observedNames[participantID], let index = participants.firstIndex(where: { $0.id == participantID }),
-               Self.normalized(participants[index].name) == previousName {
+            if let previousName = observedNames[participantID], previousName != name,
+               let index = participants.firstIndex(where: { $0.id == participantID }), Self.normalized(participants[index].name) == previousName {
                 participants[index].name = observed.name
             }
-            observedNames[participantID] = Self.normalized(observed.name)
+            observedNames[participantID] = name
             if let stableKey { stableParticipantKeys[participantID] = stableKey }
-            used.insert(participantID)
-            if observed.active { candidates.append(participantID) }
+            if observed.active, !candidates.contains(participantID) { candidates.append(participantID) }
         }
         let evidence: Evidence
         if observation.participants.contains(where: { $0.isSelf && $0.active }) || observation.status == .selfSpeaking || observation.failure == .localUserSpeaking {
             evidence = .barrier(.localUserSpeaking)
-        } else if observation.status == .ambiguous || candidates.count > 1 || observation.failure == .unidentifiedSpeaker || observation.failure == .conflictingViews {
+        } else if observation.status == .ambiguous || candidates.count > 1 || unresolvedActive
+                    || observation.failure == .unidentifiedSpeaker || observation.failure == .conflictingViews {
             evidence = .barrier(.ambiguous)
         } else if observation.failure != nil || (observation.status != .active && observation.status != .waitingForSpeaker) {
             evidence = .barrier(.unavailable)
@@ -513,6 +500,57 @@ struct TeamsAttributionSession {
 
     func participant(start: TimeInterval, end: TimeInterval) -> UUID? {
         decision(start: start, end: end).participantID
+    }
+
+    private var contextPrefix: String { contextID ?? "unknown" }
+
+    /// The earliest participant in list order among the given IDs.
+    private func earliest(_ ids: [UUID], in participants: [MeetingParticipant]) -> UUID? {
+        participants.first { ids.contains($0.id) }?.id
+    }
+
+    private mutating func resolveStable(name: String, stableKey: String, observedName: String, participants: inout [MeetingParticipant]) -> UUID {
+        let sourceKey = "\(contextPrefix)/stable/\(stableKey)"
+        if let known = participantIDs[sourceKey] { return known }
+        let byName = observedNames.filter { $0.value == name && (stableParticipantKeys[$0.key] == nil || stableParticipantKeys[$0.key] == stableKey) }.map(\.key)
+        let result = earliest(byName, in: participants)
+            ?? participants.first { $0.sourceKey == sourceKey && $0.sessionID == id }?.id
+            ?? earlier(name: name, stableKey: stableKey, in: participants)
+            ?? create(observedName, sourceKey: sourceKey, participants: &participants)
+        participantIDs[sourceKey] = result
+        return result
+    }
+
+    /// Nil when the name belongs to two people with different stable keys.
+    private mutating func resolveByName(_ name: String, observedName: String, participants: inout [MeetingParticipant]) -> UUID? {
+        let byName = observedNames.filter { $0.value == name }.map(\.key)
+        guard Set(byName.compactMap { stableParticipantKeys[$0] }).count <= 1 else { return nil }
+        let sourceKey = "\(contextPrefix)/name/\(name)"
+        if let known = participantIDs[sourceKey] { return known }
+        let result = earliest(byName, in: participants)
+            ?? participants.first { $0.sourceKey == sourceKey && $0.sessionID == id }?.id
+            ?? earlier(name: name, stableKey: nil, in: participants)
+            ?? create(observedName, sourceKey: sourceKey, participants: &participants)
+        participantIDs[sourceKey] = result
+        return result
+    }
+
+    /// A Teams participant of an earlier recording of this meeting with the same name and no conflicting stable key.
+    /// Participants of this recording from another Teams process or window are never reused.
+    private func earlier(name: String, stableKey: String?, in participants: [MeetingParticipant]) -> UUID? {
+        participants.first { participant in
+            guard participant.sessionID != id, let key = participant.sourceKey, !key.hasPrefix(Meeting.acousticSourceKeyPrefix),
+                  key.hasSuffix("/name/\(name)") || Self.normalized(participant.name) == name else { return false }
+            guard let stableKey else { return true }
+            let known = stableParticipantKeys[participant.id] ?? key.range(of: "/stable/").map { String(key[$0.upperBound...]) }
+            return known == nil || known == stableKey
+        }?.id
+    }
+
+    private func create(_ name: String, sourceKey: String, participants: inout [MeetingParticipant]) -> UUID {
+        let participant = MeetingParticipant(name: name, sourceKey: sourceKey, sessionID: id, colorIndex: participants.count)
+        participants.append(participant)
+        return participant.id
     }
 
     func decision(start: TimeInterval, end: TimeInterval) -> TeamsWordDecision {
@@ -564,7 +602,7 @@ struct TeamsAttributionSession {
         return before
     }
 
-    private static func normalized(_ name: String) -> String { name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    static func normalized(_ name: String) -> String { name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
     func diagnostics(for segments: [TranscriptSegment], now: TimeInterval) -> TeamsSpeakerDiagnostics {
         var result = TeamsSpeakerDiagnostics()

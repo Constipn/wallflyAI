@@ -208,10 +208,11 @@ struct NotesEnhancer {
 
     func generate(_ prompt: String, settings: AppSettings, apiKey: String,
                   instructions: String = Self.instructions, maximumResponseTokens: Int = 4000,
-                  jsonResponse: Bool = false) async throws -> String {
+                  jsonResponse: Bool = false, emptyOutputMessage: String = Self.emptyNotesMessage) async throws -> String {
         guard settings.provider != .disabled else { throw EnhancementServiceError(.configuration, "Enhancement is turned off. Transcript and notes are kept.") }
         if let generationOverride {
-            return try Self.validateOutput(try await generationOverride(prompt, settings, apiKey, instructions, maximumResponseTokens))
+            return try Self.validateOutput(try await generationOverride(prompt, settings, apiKey, instructions, maximumResponseTokens),
+                                           emptyMessage: emptyOutputMessage)
         }
         let request = try Self.makeRequest(prompt, settings: settings, apiKey: apiKey, instructions: instructions,
                                            maximumResponseTokens: maximumResponseTokens, jsonResponse: jsonResponse)
@@ -230,10 +231,10 @@ struct NotesEnhancer {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw EnhancementServiceError.http((response as? HTTPURLResponse)?.statusCode ?? 0)
         }
-        return try Self.decodeResponse(data, provider: settings.provider)
+        return try Self.decodeResponse(data, provider: settings.provider, emptyMessage: emptyOutputMessage)
     }
 
-    static func decodeResponse(_ data: Data, provider: EnhancementProvider) throws -> String {
+    static func decodeResponse(_ data: Data, provider: EnhancementProvider, emptyMessage: String = emptyNotesMessage) throws -> String {
         if provider == .anthropic {
             struct Message: Decodable {
                 struct Block: Decodable { let type: String; let text: String? }
@@ -244,7 +245,7 @@ struct NotesEnhancer {
             guard response.stop_reason == "end_turn" else {
                 throw MeetingError.message("Claude did not finish the response (\(response.stop_reason ?? "unknown")). Existing notes are kept; try again.")
             }
-            return try validateOutput(response.content.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n"))
+            return try validateOutput(response.content.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n"), emptyMessage: emptyMessage)
         }
         struct Completion: Decodable {
             struct Choice: Decodable {
@@ -258,7 +259,7 @@ struct NotesEnhancer {
         if let reason = result.choices.first?.finish_reason, reason != "stop" {
             throw MeetingError.message("The model did not finish the response (\(reason)). Your data is saved; try again.")
         }
-        return try Self.validateOutput(result.choices.first?.message.content ?? "")
+        return try Self.validateOutput(result.choices.first?.message.content ?? "", emptyMessage: emptyMessage)
     }
     static func endpointIssue(_ endpoint: String) -> String? {
         guard let url = URL(string: endpoint), let host = url.host, url.user == nil, url.password == nil else {
@@ -325,9 +326,11 @@ struct NotesEnhancer {
         return try JSONSerialization.data(withJSONObject: body)
     }
 
-    static func validateOutput(_ text: String) throws -> String {
+    static let emptyNotesMessage = "The model returned empty notes. Your original notes are saved."
+
+    static func validateOutput(_ text: String, emptyMessage: String = emptyNotesMessage) throws -> String {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { throw MeetingError.message("The model returned empty notes. Your original notes are saved.") }
+        guard !cleaned.isEmpty else { throw MeetingError.message(emptyMessage) }
         return cleaned
     }
 }

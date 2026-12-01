@@ -47,7 +47,7 @@ struct TaskOverviewView: View {
                                 Spacer(minLength: 8)
                                 Button("Retry task detection") {
                                     Task { await store.retryTaskExtraction(meetingID: meeting.id) }
-                                }.disabled(store.busy)
+                                }.disabled(store.busy || store.isRerunningPostProcessing(meeting.id))
                             }.font(.system(size: 12))
                         }
                     }.padding(16).background(Palette.sidebar).clipShape(RoundedRectangle(cornerRadius: 10))

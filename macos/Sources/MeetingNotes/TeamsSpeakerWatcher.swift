@@ -155,6 +155,12 @@ struct TeamsSceneSelector {
         recoverySurface = windows[(index + 1) % windows.count]
     }
 
+    /// Two lit tiles of one name are one person unless they carry two different stable keys.
+    static func speakingPeople(_ participants: [TeamsObservedParticipant]) -> Int {
+        Dictionary(grouping: participants.filter(\.active), by: { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            .values.reduce(0) { $0 + max(1, Set($1.compactMap(\.stableKey)).count) }
+    }
+
     mutating func select(_ scenes: [TeamsMeetingScene]) -> (TeamsMeetingScene, TeamsSpeakerStatus, TeamsObservationFailure?)? {
         guard var best = scenes.first(where: { $0.surfaceID == preferredSurface }) ??
                 scenes.max(by: { $0.roster.participants.count < $1.roster.participants.count }) else { return nil }
@@ -162,7 +168,7 @@ struct TeamsSceneSelector {
         recoverySurface = nil
         let speakingNames = Set(scenes.flatMap { $0.roster.participants.filter { $0.active && !$0.isSelf }
             .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } })
-        if speakingNames.count > 1 || scenes.contains(where: { $0.roster.participants.filter(\.active).count > 1 }) {
+        if speakingNames.count > 1 || scenes.contains(where: { Self.speakingPeople($0.roster.participants) > 1 }) {
             return (best, .ambiguous, .conflictingViews)
         }
         if scenes.contains(where: { $0.roster.unidentifiedActive }) { return (best, .ambiguous, .unidentifiedSpeaker) }

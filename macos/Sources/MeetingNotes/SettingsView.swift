@@ -170,7 +170,7 @@ struct SpeakerSection: View {
         Section("Speakers") {
             TeamsSpeakerSetup(store: store)
             Toggle("Match voices after the meeting", isOn: $store.settings.acousticSpeakerRecognition)
-            settingsDetail("Improves speaker attribution in the transcript. Runs locally.")
+            settingsDetail("Helps label who said what in the transcript. When the Teams names are clear enough, nothing else runs. Runs on this Mac.")
         }
     }
 }
@@ -192,6 +192,8 @@ struct TeamsSection: View {
 
 struct TranscriptionSection: View {
     @ObservedObject var store: MeetingStore
+    /// Shown as typed; the parsed list goes to the settings. Reformatting while typing would move the cursor.
+    @ViewState private var vocabularyText = ""
     var body: some View {
         Section("Transcription") {
             Picker("Service", selection: $store.settings.transcriptionProvider) {
@@ -233,6 +235,20 @@ struct TranscriptionSection: View {
             }
             Picker("Spoken language", selection: $store.settings.locale) {
                 Text("Automatic").tag("auto"); Text("German").tag("de-DE"); Text("English").tag("en-US")
+            }
+            if store.settings.transcriptionProvider == .deepgram {
+                LabeledContent("Custom vocabulary") {
+                    TextEditor(text: $vocabularyText)
+                        .font(.system(size: 13)).frame(width: 300, height: 92)
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Palette.line))
+                        .accessibilityLabel("Custom vocabulary")
+                        .onChange(of: vocabularyText) { _, text in
+                            let terms = RecordingKeyterms.parseVocabulary(text)
+                            if terms != store.settings.customVocabulary { store.settings.customVocabulary = terms }
+                        }
+                }
+                .onAppear { vocabularyText = store.settings.customVocabulary.joined(separator: "\n") }
+                settingsDetail("Names and terms that should be recognised correctly, one per line. Deepgram also gets your name, the Teams participants and words from the meeting title.")
             }
         }
     }

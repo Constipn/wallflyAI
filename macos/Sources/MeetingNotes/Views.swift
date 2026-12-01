@@ -28,6 +28,24 @@ struct MeetingWorkspace: View {
     @ViewState private var searchEverywhere = false
     @ViewState private var searchResults: [MeetingSearchResult] = []
     @ViewState private var searching = false
+    @ViewState private var attachmentStripHeight: CGFloat = 0
+    @ViewState private var chatPanelHeight: CGFloat = 0
+    @ViewState private var viewerImage: NSImage?
+    @ViewState private var viewerFailed = false
+    @ViewState private var removeImageTarget: MeetingAttachment?
+    @ViewState private var confirmRemoveImage = false
+    @ViewState private var chatExpanded = false
+    @ViewState private var previewChatExpanded = false
+
+    enum EscapeTarget: Equatable { case viewer, transcript, chat, previewChat }
+    /// Esc closes the topmost panel: image view, then transcript box, then the chat of the editor or the preview.
+    static func escapeTarget(viewer: Bool, transcript: Bool, chat: Bool, previewChat: Bool) -> EscapeTarget? {
+        if viewer { return .viewer }
+        if transcript { return .transcript }
+        if chat { return .chat }
+        if previewChat { return .previewChat }
+        return nil
+    }
     @FocusState private var searchFocused: Bool
 
     private var hasQuery: Bool { !MeetingSearch.terms(search).isEmpty }
@@ -84,6 +102,12 @@ struct MeetingWorkspace: View {
     }
     private var selectedOpeningTab: NoteTab { Self.openingTab(for: store.selectedMeeting, live: store.selectedMeeting.map { Self.isLive($0, in: store) } ?? false) }
 
+    /// The panels below the editor share the height left after the image strip (and the chat field, for the
+    /// transcript box), so the notes are not squeezed.
+    static func panelBudget(size: CGSize, strip: CGFloat, chat: CGFloat = 0) -> CGSize {
+        CGSize(width: size.width, height: max(0, size.height - max(0, strip) - max(0, chat)))
+    }
+
     private var preferredTranscriptHeight: CGFloat? { storedTranscriptHeight > 0 ? CGFloat(storedTranscriptHeight) : nil }
 
     /// The transcript tab exists only for finished meetings; live meetings keep the box below.
@@ -105,19 +129,31 @@ struct MeetingWorkspace: View {
                 Rectangle().fill(Palette.line).frame(height: 1)
                 if !store.showingOverview, let meeting = store.selectedMeeting {
                     GeometryReader { geometry in
+                      let budget = Self.panelBudget(size: geometry.size, strip: attachmentStripHeight)
+                      let transcriptBudget = Self.panelBudget(size: geometry.size, strip: attachmentStripHeight,
+                                                              chat: store.chatAvailable(meeting) ? chatPanelHeight : 0)
                       VStack(spacing: 0) {
                         editor(meeting, compact: geometry.size.width < 600).frame(maxWidth: .infinity, maxHeight: .infinity)
                         if showTranscript && currentTab(meeting) != .transcript {
                             // Automatic: flexible as before. Dragged: fixed (min == max), clamped below the measured header.
-                            let dragged = preferredTranscriptHeight.map { Self.transcriptHeight(for: geometry.size, preferred: $0, header: measuredHeader) }
-                            transcript(meeting).frame(minHeight: dragged ?? 120, maxHeight: dragged ?? Self.transcriptHeight(for: geometry.size))
+                            let dragged = preferredTranscriptHeight.map { Self.transcriptHeight(for: transcriptBudget, preferred: $0, header: measuredHeader) }
+                            transcript(meeting).frame(minHeight: dragged ?? 120, maxHeight: dragged ?? Self.transcriptHeight(for: transcriptBudget))
                                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { transcriptBoxHeight = $0 }
-                                .overlay(alignment: .top) { transcriptResizeHandle(height: transcriptBoxHeight > 0 ? transcriptBoxHeight : dragged ?? Self.transcriptHeight(for: geometry.size, preferred: nil), size: geometry.size) }
+                                .overlay(alignment: .top) { transcriptResizeHandle(height: transcriptBoxHeight > 0 ? transcriptBoxHeight : dragged ?? Self.transcriptHeight(for: transcriptBudget, preferred: nil), size: transcriptBudget) }
                                 .closesOnOutsideClick(transcriptClicks) { withAnimation(.easeInOut(duration: 0.18)) { showTranscript = false } }
                                 .background(.white)
                                 .clipShape(RoundedRectangle(cornerRadius: 22))
                                 .overlay(RoundedRectangle(cornerRadius: 22).stroke(Palette.line).allowsHitTesting(false))
                                 .padding(.horizontal, 25).padding(.top, 10)
+                        }
+                        AttachmentStrip(items: attachmentItems(meeting), horizontalPadding: geometry.size.width < 600 ? 20 : 38,
+                                        onOpen: openImage, onRemove: { removeImageTarget = $0; confirmRemoveImage = true })
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { attachmentStripHeight = $0 }
+                        if store.chatAvailable(meeting) {
+                            MeetingChatPanel(store: store, meeting: meeting, expanded: $chatExpanded, editorHeight: budget.height,
+                                             openSettings: { openSettings(.intelligence) })
+                                .padding(EdgeInsets(top: 10, leading: 25, bottom: 0, trailing: 25))
+                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { chatPanelHeight = $0 }
                         }
                         recordingBar
                       }
@@ -126,7 +162,8 @@ struct MeetingWorkspace: View {
                     TaskOverviewView(store: store, openSettings: { openSettings(.intelligence) })
                 } else if let meeting = store.selectedMeeting, !hasQuery || searchResults.contains(where: { $0.id == meeting.id }) {
                     MeetingPreview(store: store, meeting: meeting, query: hasQuery ? search : "",
-                        result: hasQuery ? searchResults.first(where: { $0.id == meeting.id }) : nil).id(meeting.id)
+                        result: hasQuery ? searchResults.first(where: { $0.id == meeting.id }) : nil,
+                        chatExpanded: $previewChatExpanded, openSettings: { openSettings(.intelligence) }).id(meeting.id)
                 } else {
                     WorkspaceEmptyState(icon: "doc.text.magnifyingglass", title: "Room for good thoughts",
                         detail: hasQuery ? "Select a search result to read the match in context." : "Select a meeting or create a new note.")
@@ -142,10 +179,11 @@ struct MeetingWorkspace: View {
                             Button("Open settings") { openSettings(.intelligence) }.buttonStyle(.link).font(.system(size: 12))
                         case .retryEnhancement(let id):
                             Button("Try again") { store.errorMessage = nil; Task { await store.enhanceNotes(meetingID: id) } }
-                                .buttonStyle(.link).font(.system(size: 12)).disabled(busy || store.enhancementConfigurationIssue != nil)
+                                .buttonStyle(.link).font(.system(size: 12))
+                                .disabled(busy || store.enhancementConfigurationIssue != nil || store.isRerunningPostProcessing(id))
                         case .retryTaskExtraction(let id):
                             Button("Try again") { store.errorMessage = nil; Task { await store.retryTaskExtraction(meetingID: id) } }
-                                .buttonStyle(.link).font(.system(size: 12)).disabled(busy)
+                                .buttonStyle(.link).font(.system(size: 12)).disabled(busy || store.isRerunningPostProcessing(id))
                         case nil: EmptyView()
                         }
                         Button { store.errorMessage = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
@@ -185,6 +223,29 @@ struct MeetingWorkspace: View {
         }
         .foregroundStyle(Palette.ink)
         .tint(Palette.red600)
+        .overlay {
+            if let viewerImage { AttachmentViewer(image: viewerImage) { self.viewerImage = nil } }
+        }
+        .background {
+            // Present only while something can be closed, so Esc keeps its meaning elsewhere (search field, sheets).
+            if let target = Self.escapeTarget(viewer: viewerImage != nil, transcript: showTranscript, chat: chatExpanded, previewChat: previewChatExpanded) {
+                Button("") {
+                    switch target {
+                    case .viewer: viewerImage = nil
+                    case .transcript: withAnimation(.easeInOut(duration: 0.18)) { showTranscript = false }
+                    case .chat: chatExpanded = false
+                    case .previewChat: previewChatExpanded = false
+                    }
+                }.keyboardShortcut(.cancelAction).opacity(0).accessibilityHidden(true)
+            }
+        }
+        .confirmationDialog(AttachmentTexts.confirmTitle, isPresented: $confirmRemoveImage, titleVisibility: .visible) {
+            Button(AttachmentTexts.confirmButton, role: .destructive) {
+                if let target = removeImageTarget, let id = store.selectedID { store.removeAttachment(meetingID: id, attachmentID: target.id) }
+                removeImageTarget = nil
+            }
+        } message: { Text(AttachmentTexts.confirmDetail) }
+        .alert(AttachmentTexts.openFailedTitle, isPresented: $viewerFailed) { Button("OK") { } } message: { Text(AttachmentTexts.openFailed) }
         .sheet(isPresented: $showSettings) { MeetingSettingsView(store: store, category: settingsCategory) }
         .focusedSceneValue(\.meetingMenu, menuActions)
         .onPreferenceChange(ChildModalPresentedKey.self) { childModalOpen = $0 }
@@ -204,11 +265,22 @@ struct MeetingWorkspace: View {
             }.disabled(renameTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .onChange(of: store.workspacePresentation) { _, presentation in
+            // Closing the editor or the preview drops a waiting question; nothing is stored.
+            if let id = store.selectedID { store.cancelChat(id) }
+            chatExpanded = false; previewChatExpanded = false
             if presentation != .overview { tasksSelected = false }
             if presentation == .editor { focusMode = true }
         }
         .onChange(of: store.libraryScope) { _, _ in searchEverywhere = false }
         .onChange(of: store.requestedPersonSource) { _, source in if source != nil { noteTab = .transcript; showTranscript = false } }
+        // Only one panel below the editor is open at a time.
+        .onChange(of: chatExpanded) { _, expanded in if expanded { withAnimation(.easeInOut(duration: 0.18)) { showTranscript = false } } }
+        .onChange(of: showTranscript) { _, shown in if shown { chatExpanded = false } }
+        .onChange(of: store.selectedID) { previous, _ in
+            // Opening another meeting drops a waiting question; nothing is stored.
+            if let previous { store.cancelChat(previous) }
+            chatExpanded = false; previewChatExpanded = false
+        }
         .onChange(of: store.selectedID) { _, _ in noteTab = store.requestedPersonSource == nil ? selectedOpeningTab : .transcript; showTranscript = false; showRecordingInfo = false }
         .onChange(of: store.notePresentationID) { _, _ in noteTab = store.requestedPersonSource == nil ? selectedOpeningTab : .transcript; showTranscript = false; focusMode = true }
         .onChange(of: store.selectedMeeting.map(transcriptTabAvailable) ?? false) { _, available in if !available && noteTab == .transcript { noteTab = .notes } }
@@ -343,6 +415,11 @@ struct MeetingWorkspace: View {
                             }
                         }
                     }.disabled(!store.folderLibraryAvailable)
+                    if store.workspacePresentation == .editor, let id = store.selectedID {
+                        Button(MeetingStore.rerunPostProcessingTitle, systemImage: "arrow.clockwise") {
+                            Task { await store.rerunPostProcessing(meetingID: id) }
+                        }.disabled(!store.canRerunPostProcessing(id))
+                    }
                     Divider()
                     Button("Rename meeting…", systemImage: "pencil") { if let id = store.selectedID { requestRename(id) } }.disabled(busy)
                     Button("Delete meeting…", systemImage: "trash", role: .destructive) { if let id = store.selectedID { requestDelete(id) } }.disabled(busy)
@@ -350,6 +427,16 @@ struct MeetingWorkspace: View {
                     .help("More actions").accessibilityLabel("More actions")
             }
         }.padding(.horizontal, 25).frame(height: 62)
+    }
+
+    /// Entries with an invalid file name are hidden, never removed from the meeting file.
+    private func attachmentItems(_ meeting: Meeting) -> [(attachment: MeetingAttachment, url: URL)] {
+        (meeting.attachments ?? []).compactMap { attachment in store.attachmentURL(attachment, meetingID: meeting.id).map { (attachment, $0) } }
+    }
+
+    private func openImage(_ url: URL) {
+        let size = NSApp.keyWindow?.frame.size ?? NSScreen.main?.visibleFrame.size ?? CGSize(width: 1200, height: 800)
+        if let image = AttachmentViewer.load(url, fitting: size) { viewerImage = image } else { viewerFailed = true }
     }
 
     private func requestRename(_ id: UUID) {
@@ -391,7 +478,7 @@ struct MeetingWorkspace: View {
             actions.transcriptShown = showTranscript
             actions.toggleTranscript = { withAnimation(.easeInOut(duration: 0.18)) { showTranscript.toggle() } }
         }
-        if meeting.hasTranscriptText, !busy, store.enhancementConfigurationIssue == nil {
+        if meeting.hasTranscriptText, !busy, store.enhancementConfigurationIssue == nil, !store.isRerunningPostProcessing(meeting.id) {
             actions.enhanceTitle = meeting.enhancedNotes.isEmpty ? "Enhance notes" : "Enhance again"
             actions.enhance = { Task { await store.enhanceNotes(meetingID: meeting.id) } }
         }
@@ -423,7 +510,8 @@ struct MeetingWorkspace: View {
                         Text("After the meeting, turn your notes and the transcript into a clear summary.")
                             .font(.system(size: 13)).foregroundStyle(Palette.muted).multilineTextAlignment(.center).lineSpacing(5)
                         if meeting.hasTranscriptText {
-                            Button("Enhance notes") { Task { await store.enhanceNotes(meetingID: meeting.id) } }.buttonStyle(.borderedProminent).disabled(busy || store.enhancementConfigurationIssue != nil).padding(.top, 6)
+                            Button("Enhance notes") { Task { await store.enhanceNotes(meetingID: meeting.id) } }.buttonStyle(.borderedProminent)
+                                .disabled(busy || store.enhancementConfigurationIssue != nil || store.isRerunningPostProcessing(meeting.id)).padding(.top, 6)
                         }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -432,7 +520,17 @@ struct MeetingWorkspace: View {
                             enhancementSetupNotice
                             markdown(meeting.displayedEnhancedNotes)
                             Text("Enhanced with \(meeting.enhancementEngine)").font(.system(size: 12)).foregroundStyle(Palette.muted).padding(.top, 20)
-                            Button("Enhance again") { Task { await store.enhanceNotes(meetingID: meeting.id) } }.font(.system(size: 12)).disabled(busy || store.enhancementConfigurationIssue != nil)
+                            HStack(spacing: 8) {
+                                Button("Enhance again") { Task { await store.enhanceNotes(meetingID: meeting.id) } }.font(.system(size: 12))
+                                    .disabled(busy || store.enhancementConfigurationIssue != nil || store.isRerunningPostProcessing(meeting.id))
+                                Button(MeetingStore.rerunPostProcessingTitle) { Task { await store.rerunPostProcessing(meetingID: meeting.id) } }
+                                    .font(.system(size: 12)).help(MeetingStore.rerunPostProcessingHint)
+                                    .disabled(!store.canRerunPostProcessing(meeting.id))
+                                let progress = store.rerunProgress(meeting.id)
+                                if !progress.isEmpty {
+                                    Text(progress).font(.system(size: 12)).foregroundStyle(Palette.muted).padding(.leading, 2)
+                                }
+                            }
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 25)
                     }
                 }
@@ -442,9 +540,17 @@ struct MeetingWorkspace: View {
                         if meeting.notes.isEmpty {
                             Text("Capture thoughts and notes…").font(.system(size: 16)).foregroundStyle(Palette.muted.opacity(0.8)).padding(.top, 25).padding(.leading, 5).allowsHitTesting(false)
                         }
-                        TextEditor(text: Binding(get: { store.meetings.first { $0.id == meeting.id }?.notes ?? "" }, set: { store.updateNotes($0, meetingID: meeting.id) }))
-                            .font(.system(size: 14)).lineSpacing(7).scrollContentBackground(.hidden).padding(.top, 18)
-                            .opacity(meeting.notes.isEmpty ? 0.72 : 1).disabled(store.enhancingID == meeting.id || store.extractingTasksID == meeting.id)
+                        NotesTextEditor(text: store.meetings.first { $0.id == meeting.id }?.notes ?? "",
+                                        onChange: { store.updateNotes($0, meetingID: meeting.id) },
+                                        isEditable: store.enhancingID != meeting.id && store.extractingTasksID != meeting.id,
+                                        onPaste: { store.pasteImages(meetingID: meeting.id) },
+                                        canPasteWithoutText: { ClipboardImageReader.mayContainImages(.general) },
+                                        onDropImages: { store.dropImages(meetingID: meeting.id, from: $0) },
+                                        onDropFiles: { store.attachDroppedFiles(meetingID: meeting.id, urls: $0) })
+                            .padding(.top, 18)
+                            .opacity(meeting.notes.isEmpty ? 0.72 : 1)
+                            // A fresh text view per meeting: no caret, selection or undo history crosses meetings.
+                            .id(meeting.id)
                     }
                     if meeting.hasTranscriptText {
                         HStack(spacing: 12) {
@@ -453,7 +559,7 @@ struct MeetingWorkspace: View {
                                 else { Task { await store.enhanceNotes(meetingID: meeting.id) } }
                             } label: {
                                 Label(store.enhancementConfigurationIssue != nil ? "Set up enhancement…" : meeting.enhancedNotes.isEmpty ? "Enhance notes" : "Enhance again", systemImage: "sparkles")
-                            }.buttonStyle(.borderedProminent).disabled(busy)
+                            }.buttonStyle(.borderedProminent).disabled(busy || store.isRerunningPostProcessing(meeting.id))
                                 .help(store.enhancementConfigurationIssue ?? "Enhance notes and transcript")
                             if store.enhancingID == meeting.id || store.extractingTasksID == meeting.id {
                                 ProgressView().controlSize(.small)
@@ -570,8 +676,8 @@ struct MeetingWorkspace: View {
                     ProgressView().controlSize(.mini)
                     Text(store.diarizationQueue.first == meeting.id ? store.diarizationProgress : "Waiting for speaker matching…")
                 }.font(.system(size: 12)).foregroundStyle(Palette.muted).padding(.horizontal, 23).padding(.bottom, 12)
-            } else if meeting.diarization?.status == .failed, let message = meeting.diarization?.message {
-                Text("Speaker matching failed · \(message)").font(.system(size: 12)).foregroundStyle(Palette.muted)
+            } else if let line = meeting.diarizationStatusLine {
+                Text(line).font(.system(size: 12)).foregroundStyle(Palette.muted)
                     .lineLimit(2).padding(.horizontal, 23).padding(.bottom, 12)
             }
             Rectangle().fill(Palette.line.opacity(0.7)).frame(height: 1)
@@ -704,7 +810,13 @@ struct MeetingWorkspace: View {
         }.buttonStyle(.borderedProminent).disabled(busy).help(title).accessibilityLabel(title)
     }
 
-    private func markdown(_ text: String) -> some View {
+    private func markdown(_ text: String) -> some View { MarkdownText(text: text) }
+}
+
+/// The Markdown subset of enhanced notes and chat answers: headings, bullets, inline emphasis; selectable.
+struct MarkdownText: View {
+    let text: String
+    var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
                 if line.hasPrefix("# ") { Text(String(line.dropFirst(2))).font(.system(size: 25, weight: .medium, design: .serif)).padding(.top, 8) }

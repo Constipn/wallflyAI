@@ -112,6 +112,9 @@ final class DetectorDelegate: NSObject, NSApplicationDelegate {
         }
         let trusted = AXIsProcessTrusted()
         var message = snapshot.status
+        // Screen sharing can hide the call controls; live Teams call audio keeps the announced call open.
+        let sample = DetectionPolicy.effectiveSample(snapshot.sample, callOpen: policy.eventID != nil) { TeamsAudioSessions.read() }
+        if sample != snapshot.sample { message = DetectionPolicy.callAudioStatus }
         if let diagnosticRequest, !snapshot.diagnostics.initializing {
             pendingDiagnostic = nil
             do {
@@ -122,12 +125,12 @@ final class DetectorDelegate: NSObject, NSApplicationDelegate {
         try? storage.write(DetectionStatus(message: message, accessibilityTrusted: trusted,
                                            helperVersion: helperVersion), to: "status.json")
         let previous = policy
-        let event = policy.observe(snapshot.sample, at: Date().timeIntervalSince1970)
+        let event = policy.observe(sample, at: Date().timeIntervalSince1970)
         if policy != previous {
             do { try storage.write(policy, to: "session.json") }
             catch { hidePopup(); return } // No persistent suppression means no repeated pop-ups.
         }
-        switch snapshot.sample {
+        switch sample {
         case .active:
             lastFrame = snapshot.windowFrame
             if let event, !mainAppSuppressesPopup() { showPopup(event) }

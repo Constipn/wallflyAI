@@ -37,7 +37,7 @@ struct MeetingRepository {
         return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" && $0.lastPathComponent != "settings.json" }
             .map { url -> Meeting in
-                var meeting = try JSONDecoder().decode(Meeting.self, from: Data(contentsOf: url))
+                var meeting = try UnknownKeys.shared.decode(Meeting.self, from: Data(contentsOf: url), at: url, schema: Meeting.keySchema)
                 if legacyRoot != nil {
                     let files = meeting.audioFiles.map(currentAudioPath)
                     let pending = meeting.audioDeletionPending?.map(currentAudioPath)
@@ -54,10 +54,12 @@ struct MeetingRepository {
     }
     func save(_ meeting: Meeting) throws {
         try prepare()
-        let data = try JSONEncoder().encode(meeting)
         let url = root.appendingPathComponent("\(meeting.id.uuidString).json")
+        // Keys another app sharing this library wrote into the file are carried over.
+        let data = UnknownKeys.shared.preserving(try JSONEncoder().encode(meeting), at: url, schema: Meeting.keySchema)
         try data.write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        UnknownKeys.shared.recordWrite(url)
     }
     func audioDirectory(for id: UUID) throws -> URL {
         try prepare()
@@ -79,10 +81,12 @@ struct MeetingRepository {
 
     func delete(_ meeting: Meeting) throws {
         let json = root.appendingPathComponent("\(meeting.id.uuidString).json")
-        // Removing recordings first keeps the meeting entry available if removal fails.
+        // Removing images and recordings first keeps the meeting entry available if removal fails.
+        try removeAttachmentDirectory(for: meeting.id)
         let audio = root.appendingPathComponent("Audio/\(meeting.id.uuidString)")
         if FileManager.default.fileExists(atPath: audio.path) { try FileManager.default.removeItem(at: audio) }
         if FileManager.default.fileExists(atPath: json.path) { try FileManager.default.removeItem(at: json) }
+        UnknownKeys.shared.forget(json)
     }
     func loadSettings() throws -> AppSettings {
         let path = root.appendingPathComponent("settings.json")
@@ -91,7 +95,9 @@ struct MeetingRepository {
     }
     func saveSettings(_ settings: AppSettings) throws {
         try prepare()
-        try JSONEncoder().encode(settings).write(to: root.appendingPathComponent("settings.json"), options: .atomic)
+        let url = root.appendingPathComponent("settings.json")
+        try UnknownKeys.shared.preserving(try JSONEncoder().encode(settings), at: url, schema: AppSettings.keySchema).write(to: url, options: .atomic)
+        UnknownKeys.shared.recordWrite(url)
     }
     func loadFolderCatalog() throws -> FolderCatalog {
         let url = root.appendingPathComponent("Library/folders.json")

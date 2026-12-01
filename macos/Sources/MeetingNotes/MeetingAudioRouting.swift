@@ -11,6 +11,15 @@ struct RecordingAudioSelection {
     /// A session copy: never persist the resolved source over the user's choice.
     var settings: AppSettings
     var explanation = ""
+    /// What the Teams detection decided for this attempt; nil when it did not look.
+    var teamsCall: Bool?
+    var teamsProbe: TeamsAudioDetection?
+
+    var namesWanted: Bool { settings.teamsSpeakerNames }
+    /// Names depend on the call, not on the audio source: a detected call or Teams chosen as the source.
+    var namesActive: Bool { namesWanted && (teamsCall == true || settings.usesTeamsNames) }
+    func openAIModel(for speaker: Speaker) -> String { settings.openAIModel(for: speaker, teamsNames: namesActive) }
+    var transcriptionStatus: String { settings.transcriptionStatus(teamsNames: namesActive) }
 
     var displayName: String {
         let id = settings.audioSourceBundleID
@@ -56,6 +65,12 @@ final class TeamsAudioProbe: @unchecked Sendable {
             }
         }
     }
+
+    func callAudio() async -> TeamsCallAudio? {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: TeamsAudioSessions.read()) }
+        }
+    }
 }
 
 @MainActor
@@ -76,28 +91,44 @@ final class MeetingAudioRouting {
 
     func resolve(settings: AppSettings) async throws -> RecordingAudioSelection {
         try Task.checkCancellation()
-        guard settings.automaticMeetingAudioSource else { return .init(settings: settings) }
+        guard settings.automaticMeetingAudioSource else {
+            // A manual source stays as chosen. Chunked providers decide word times when their pipelines are built,
+            // so they look for a call first; Deepgram always has word times and the recording watch finds a call later.
+            guard settings.teamsSpeakerNames, !settings.usesTeamsNames, settings.transcriptionProvider != .deepgram else {
+                return .init(settings: settings)
+            }
+            let detection = try await detectCall()
+            return .init(settings: settings, teamsCall: Self.call(detection), teamsProbe: detection)
+        }
         var session = settings
         session.automaticMeetingAudioSource = false
         session.audioSourceBundleID = ""
+        let detection = try await detectCall()
+        var selection = RecordingAudioSelection(settings: session, teamsCall: Self.call(detection), teamsProbe: detection)
+        switch detection {
+        case .active: selection.settings.audioSourceBundleID = TeamsAccessibility.bundleID
+        case .absent, .notRunning: break
+        case .needsAccessibility: selection.explanation = "Teams detection needs Accessibility access · Using system audio"
+        case .unknown: selection.explanation = "Teams meeting cannot be reliably detected · Using system audio"
+        }
+        return selection
+    }
+
+    /// Samples until positive evidence or the deadline; unreadable samples are retried.
+    private func detectCall() async throws -> TeamsAudioDetection {
         let deadline = now() + timeout
         while true {
             let detection = await sample()
             try Task.checkCancellation()
-            switch detection {
-            case .active:
-                session.audioSourceBundleID = TeamsAccessibility.bundleID
-                return .init(settings: session)
-            case .absent, .notRunning:
-                return .init(settings: session)
-            case .needsAccessibility:
-                return .init(settings: session, explanation: "Teams detection needs Accessibility access · Using system audio")
-            case .unknown:
-                if now() >= deadline {
-                    return .init(settings: session, explanation: "Teams meeting cannot be reliably detected · Using system audio")
-                }
-                try await pause()
-            }
+            if detection != .unknown || now() >= deadline { return detection }
+            try await pause()
+        }
+    }
+    private static func call(_ detection: TeamsAudioDetection) -> Bool? {
+        switch detection {
+        case .active: return true
+        case .absent, .notRunning: return false
+        case .unknown, .needsAccessibility: return nil
         }
     }
 

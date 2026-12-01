@@ -20,6 +20,9 @@ final class DeepgramTranscriptionPipeline: AudioTranscribing, @unchecked Sendabl
         var duration: Double { Double(data.count) / 32_000 }
     }
     private enum State { case idle, connecting, streaming, recovering, paused, closing, ended }
+    /// How much of the enriched request is sent. A rejected handshake steps down once per level
+    /// and the level stays for the lifetime of this pipeline.
+    enum RequestLevel: String { case full = "Full", withoutLanguageHints = "WithoutLanguageHints", bare = "Bare" }
     private let queue = DispatchQueue(label: "meetingnotes.deepgram", qos: .userInitiated)
     private let admission = NSLock()
     private var admittedSeconds = 0.0
@@ -60,6 +63,10 @@ final class DeepgramTranscriptionPipeline: AudioTranscribing, @unchecked Sendabl
     private var lastSend = 0.0
     private var nextRetry = 0.0
     private var failures = 0
+    private let keyterms: (@Sendable () throws -> [String])?
+    private var requestLevel = RequestLevel.full
+    private var requestHints = 0
+    private var requestKeyterms = 0
     private var finishing = false
     private var finishDeadline: Double?
     private var finishWaiters: [CheckedContinuation<Void, Never>] = []
@@ -81,6 +88,7 @@ final class DeepgramTranscriptionPipeline: AudioTranscribing, @unchecked Sendabl
          sampleAccurateTimestamps: Bool = true, policy: Policy = Policy(),
          now: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime },
          automaticTimer: Bool = true,
+         keyterms: (@Sendable () throws -> [String])? = nil,
          makeTransport: @escaping @Sendable (URLRequest) -> any DeepgramTransport = { DeepgramWebSocket(request: $0) }) throws {
         guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MeetingError.message("No Deepgram API key found. Set DEEPGRAM_API_KEY or enter it in Settings.")
@@ -89,6 +97,7 @@ final class DeepgramTranscriptionPipeline: AudioTranscribing, @unchecked Sendabl
         self.onSegment = onSegment; self.onEvent = onEvent; self.onError = onError
         self.sampleAccurateTimestamps = sampleAccurateTimestamps
         self.policy = policy; self.now = now; self.makeTransport = makeTransport
+        self.keyterms = keyterms
         self.audioFileName = recordingURL?.lastPathComponent
         if let recordingURL { audioFile = try AVAudioFile(forWriting: recordingURL, settings: format.settings) }
         if automaticTimer {
@@ -268,7 +277,17 @@ final class DeepgramTranscriptionPipeline: AudioTranscribing, @unchecked Sendabl
         onEvent(.state(speaker, "Connecting…"))
         operationDeadline = now() + policy.operationTimeout
         let current = generation
-        let transport = makeTransport(DeepgramConfiguration.request(key: key, locale: locale))
+        // Keyterms are request parameters: names learned meanwhile take effect with this connection.
+        var terms: [String] = []
+        if requestLevel != .bare, let keyterms {
+            do { terms = DeepgramKeyterms.normalize(try keyterms()) }
+            catch { Self.logger.info("Deepgram source=\(self.speaker.rawValue, privacy: .public) keytermSourceError=\(String(describing: type(of: error)), privacy: .public)") }
+        }
+        let hints = requestLevel == .full
+        requestKeyterms = terms.count
+        requestHints = DeepgramConfiguration.hintCount(for: locale, languageHints: hints)
+        Self.logger.info("\(Self.connectLog(speaker: self.speaker, keyterms: self.requestKeyterms, hints: self.requestHints, level: self.requestLevel), privacy: .public)")
+        let transport = makeTransport(DeepgramConfiguration.request(key: key, locale: locale, keyterms: terms, languageHints: hints))
         self.transport = transport
         transport.open { [weak self] result in
             guard let self else { return }
@@ -366,8 +385,20 @@ final class DeepgramTranscriptionPipeline: AudioTranscribing, @unchecked Sendabl
         else { tick() }
     }
 
+    /// Counts and level only, never the terms: they are names.
+    static func connectLog(speaker: Speaker, keyterms: Int, hints: Int, level: RequestLevel) -> String {
+        "Deepgram source=\(speaker.rawValue) connect keyterms=\(keyterms) languageHints=\(hints) level=\(level.rawValue)"
+    }
+
     private func transportFailed(_ error: Error) {
-        if let failure = error as? DeepgramTransportError,
+        if let failure = error as? DeepgramTransportError, [400, 422].contains(failure.status),
+           state == .connecting, requestHints > 0 || requestKeyterms > 0 {
+            // The handshake rejected an addition: drop the hints first, then the keyterms, without a pause or a gap.
+            requestLevel = requestHints > 0 && requestKeyterms > 0 ? .withoutLanguageHints : .bare
+            Self.logger.info("Deepgram source=\(self.speaker.rawValue, privacy: .public) enrichedRequestRejected status=\(failure.status) keyterms=\(self.requestKeyterms) languageHints=\(self.requestHints); reconnecting level=\(self.requestLevel.rawValue, privacy: .public)")
+            disconnect(reason: "Reconnecting transcription", retry: false)
+            tick()
+        } else if let failure = error as? DeepgramTransportError,
            [400, 401, 402, 403, 404, 422].contains(failure.status) {
             invalidate(markUnconfirmed: true)
             state = .paused

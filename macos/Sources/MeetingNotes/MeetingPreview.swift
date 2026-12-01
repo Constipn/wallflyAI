@@ -5,6 +5,9 @@ struct MeetingPreview: View {
     let meeting: Meeting
     var query = ""
     var result: MeetingSearchResult?
+    @Binding var chatExpanded: Bool
+    var openSettings: () -> Void = { }
+    @ViewState private var height: CGFloat = 600
     @ViewState private var source: MeetingSearchSource = .notes
     @ViewState private var hitIndex = 0
     private var hits: [MeetingSearchHit] { result?.hits ?? [] }
@@ -80,7 +83,15 @@ struct MeetingPreview: View {
                 .onChange(of: result) { _, _ in reset(); scroll(proxy) }
                 .onChange(of: hitIndex) { _, _ in scroll(proxy) }
             }
-        }.accessibilityIdentifier("meeting-preview")
+            if store.chatAvailable(meeting) {
+                // Aligned with the content column.
+                MeetingChatPanel(store: store, meeting: meeting, expanded: $chatExpanded, editorHeight: height, openSettings: openSettings)
+                    .frame(maxWidth: 870).padding(EdgeInsets(top: 10, leading: 25, bottom: 16, trailing: 25))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+        .accessibilityIdentifier("meeting-preview")
     }
 
     private var tabs: some View {

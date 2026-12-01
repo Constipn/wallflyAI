@@ -67,8 +67,15 @@ struct Meeting: Identifiable, Codable, Equatable {
     var transcriptMirror: TranscriptMirrorDestination?
     var personSummary: PersonSummaryRun?
     var personSummaryError: String?
+    /// One entry per recording attempt. Optional so meetings saved before it existed decode unchanged.
+    var recordingSessions: [RecordingSessionInfo]?
+    /// Images pasted into "My notes", oldest first. Missing when there are none.
+    var attachments: [MeetingAttachment]?
+    /// Answered questions about the meeting, oldest first. Missing until the first answer.
+    var chat: [ChatMessage]?
 
-    var needsSuggestedTitle: Bool {
+    var needsSuggestedTitle: Bool { Self.isPlaceholderTitle(title) }
+    static func isPlaceholderTitle(_ title: String) -> Bool {
         let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty || ["New note", "Untitled meeting", "Neue Notiz", "Unbenanntes Meeting"].contains(value)
     }
@@ -170,6 +177,8 @@ struct AppSettings: Codable, Equatable {
     var keepAudio: Bool = true
     var deleteAudioAfterProcessing = true
     var taskOwnerName = ""
+    /// Names and terms the live recognition should spell correctly, in priority order. Deepgram only.
+    var customVocabulary: [String] = []
     var audioSourceBundleID: String = ""
     var automaticMeetingAudioSource = true
     var microphoneUID = ""
@@ -181,25 +190,30 @@ struct AppSettings: Codable, Equatable {
     var transcriptMirrorEnabled = false
     var transcriptMirrorFolder: TranscriptMirrorDestination?
     var personSummariesEnabled = true
+    /// Teams names without detection: Teams is chosen manually as the source. A detected call enables names
+    /// for any source (`RecordingAudioSelection.namesActive`).
     var usesTeamsNames: Bool { teamsSpeakerNames && !automaticMeetingAudioSource && audioSourceBundleID == TeamsAccessibility.bundleID }
-    func openAIModel(for speaker: Speaker) -> String {
-        usesTeamsNames && speaker == .others ? "whisper-1" : Self.openAITranscriptionModel
+    func openAIModel(for speaker: Speaker) -> String { openAIModel(for: speaker, teamsNames: usesTeamsNames) }
+    /// Teams names need word times on the Others track, which OpenAI only returns with Whisper.
+    func openAIModel(for speaker: Speaker, teamsNames: Bool) -> String {
+        teamsNames && speaker == .others ? "whisper-1" : Self.openAITranscriptionModel
     }
-    var transcriptionStatus: String {
+    var transcriptionStatus: String { transcriptionStatus(teamsNames: usesTeamsNames) }
+    func transcriptionStatus(teamsNames: Bool) -> String {
         if transcriptionProvider == .deepgram { return "Deepgram · Nova-3 · Live streaming" }
         if transcriptionProvider == .openWhispr { return "Whisper Turbo on this Mac" }
-        return usesTeamsNames ? "OpenAI · Teams: Whisper · Me: GPT-Transcribe" : "Transcription with OpenAI · GPT-Transcribe"
+        return teamsNames ? "OpenAI · Teams: Whisper · Me: GPT-Transcribe" : "Transcription with OpenAI · GPT-Transcribe"
     }
 
 
     init() { }
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case transcriptionProvider, transcriptionModel, locale, provider, endpoint, model, keepAudio, audioSourceBundleID
         case openWhisprAppPath, whisperModelPath, transcriptionConfigurationVersion
         case teamsSpeakerNames, microphoneUID, automaticMeetingAudioSource, acousticSpeakerRecognition
         case autoStopWhenMeetingEnds, deleteAudioAfterProcessing, taskOwnerName
         case transcriptMirrorEnabled, transcriptMirrorFolder, personSummariesEnabled
-        case onboardingCompleted, enhancementModels, anthropicWorkspaceID
+        case onboardingCompleted, enhancementModels, anthropicWorkspaceID, customVocabulary
     }
     init(from decoder: Decoder) throws {
         self.init()
@@ -242,6 +256,7 @@ struct AppSettings: Codable, Equatable {
         // The removed "don't store audio" choice becomes automatic deletion after processing.
         if !keepAudio { keepAudio = true; deleteAudioAfterProcessing = true }
         taskOwnerName = try values.decodeIfPresent(String.self, forKey: .taskOwnerName) ?? ""
+        customVocabulary = try values.decodeIfPresent([String].self, forKey: .customVocabulary) ?? []
         audioSourceBundleID = try values.decodeIfPresent(String.self, forKey: .audioSourceBundleID) ?? audioSourceBundleID
         // Adopt automatic routing once for the two common sources; preserve other apps
         // and every explicit choice saved by a version with this setting.

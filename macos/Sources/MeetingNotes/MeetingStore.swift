@@ -1,11 +1,14 @@
 import AppKit
 import Combine
 import AVFoundation
+import OSLog
 import TeamsDetectionKit
 
 typealias MeetingTaskExtraction = (Meeting, AppSettings, String, @escaping @Sendable (String) async -> Void) async throws -> [TaskDraft]
 typealias MeetingFullEnhancement = (Meeting, AppSettings, String, @escaping @Sendable (String) async -> Void) async throws -> MeetingEnhancementResult
 typealias MeetingPersonSummary = (Meeting, AppSettings, String) async throws -> PersonSummaryRun
+/// Meeting, earlier chat, question, settings, key → answer.
+typealias MeetingQuestionAnswer = (Meeting, [ChatMessage], String, AppSettings, String) async throws -> String
 
 enum MeetingWorkspacePresentation {
     case overview, preview, editor
@@ -81,10 +84,18 @@ final class MeetingStore: ObservableObject {
     private let extractMeetingTasks: MeetingTaskExtraction
     private let enhanceMeetingAll: MeetingFullEnhancement
     private let summarizePeople: MeetingPersonSummary
+    private let answerMeetingQuestion: MeetingQuestionAnswer
+    /// The question waiting for its answer, per meeting.
+    @Published private(set) var chatPending: [UUID: String] = [:]
+    /// The last unanswered question with its error, per meeting.
+    @Published private(set) var chatFailures: [UUID: ChatFailure] = [:]
+    private var chatTasks: [UUID: Task<Void, Never>] = [:]
     private let transcriptMirror: TranscriptMirror
     private let acousticDiarizer: any AcousticDiarizer
     /// Tail of the serial chain of acoustic speaker runs; cancelled on quit.
     private var diarizationTask: Task<Void, Never>?
+    /// The meeting whose post-processing runs again; its enhance commands are locked meanwhile.
+    @Published private(set) var rerunningID: UUID?
     /// The diarizer call of the running acoustic run (off the main actor); cancelled on quit.
     private var diarizationWork: Task<[AcousticSegment], Error>?
     @Published private(set) var repository: MeetingRepository
@@ -115,11 +126,20 @@ final class MeetingStore: ObservableObject {
     private var isQuitting = false
     private var teamsWatcher: TeamsSpeakerWatcher?
     private var attributionSession: TeamsAttributionSession?
+    /// Teams names are being read for the running recording.
+    var teamsNamesActive: Bool { attributionSession != nil }
     private let teamsInbox = TeamsObservationInbox()
     private let audioRouting: MeetingAudioRouting
     private let recordingAttempt: ((RecordingAudioSelection) async throws -> Void)?
     private var activeCaptureAttemptID: UUID?
     private let meetingEndWatch: MeetingEndWatch?
+    private static let logger = Logger(subsystem: "io.github.constipn.wallfly", category: "recording")
+    /// Audible seconds of the meeting track, fed by the capture callback for the end-of-meeting check.
+    let othersAudibility = OthersAudibility()
+    /// The `recordingSessions` entry of the running attempt.
+    private var recordingEntryID: UUID?
+    let liveKeyterms = LockedValue<[String]>([])
+    private var liveKeytermSignature = ""
     private var meetingEndTask: Task<Void, Never>?
 
     var selectedMeeting: Meeting? { meetingSnapshot(for: selectedID) }
@@ -164,6 +184,9 @@ final class MeetingStore: ObservableObject {
          summarizePeople: @escaping MeetingPersonSummary = { meeting, settings, key in
              try await PersonSummarizer().summarize(meeting, settings: settings, apiKey: key)
          },
+         answerMeetingQuestion: @escaping MeetingQuestionAnswer = { meeting, history, question, settings, key in
+             try await MeetingChat().answer(meeting: meeting, history: history, question: question, settings: settings, apiKey: key)
+         },
          acousticDiarizer: (any AcousticDiarizer)? = nil,
          writer: MeetingWriter? = nil, checkpointInterval: TimeInterval? = 30,
          saveDebounce: TimeInterval = 1.5, saveDebounceCap: TimeInterval = 5) {
@@ -183,19 +206,25 @@ final class MeetingStore: ObservableObject {
         self.recordingAttempt = recordingAttempt
         // Tests that stub the capture must not drive the real Accessibility probe.
         if let meetingEndWatch { self.meetingEndWatch = meetingEndWatch }
-        else if recordingAttempt == nil { let probe = TeamsAudioProbe(); self.meetingEndWatch = MeetingEndWatch(sample: { await probe.sample() }) }
+        else if recordingAttempt == nil {
+            let probe = TeamsAudioProbe()
+            self.meetingEndWatch = MeetingEndWatch(sample: { await probe.sample() }, audio: { await probe.callAudio() })
+        }
         else { self.meetingEndWatch = nil }
         self.extractMeetingTasks = extractMeetingTasks
         self.enhanceMeetingAll = enhanceMeetingAll
         self.summarizePeople = summarizePeople
+        self.answerMeetingQuestion = answerMeetingQuestion
         let hadSavedSettings = FileManager.default.fileExists(atPath: repository.root.appendingPathComponent("settings.json").path)
         do {
             meetings = try repository.load()
             personSummaryErrors = Dictionary(uniqueKeysWithValues: meetings.compactMap { meeting in
                 meeting.personSummaryError.map { (meeting.id, $0) }
             })
-            // A run cut off by quitting the app never finished; show it as interrupted instead of running.
-            for index in meetings.indices where meetings[index].diarization?.status == .running {
+            // A run of this app cut off by quitting never finished; show it as interrupted instead of running.
+            // A cloud run of the other app sharing the library continues there and is left alone.
+            for index in meetings.indices where meetings[index].diarization?.status == .running
+                && meetings[index].diarization?.engine != Self.foreignCloudDiarizationEngine {
                 meetings[index].diarization?.status = .failed
                 meetings[index].diarization?.message = "Interrupted because the app was quit."
                 // Saved once, so the repair does not repeat at every launch; a failed write only repeats it.
@@ -241,7 +270,7 @@ final class MeetingStore: ObservableObject {
             Task { @MainActor in
                 guard let self, self.isRecording else { return }
                 self.errorMessage = "Recording ended because the Mac went to sleep. The meeting was saved."
-                await self.stopRecording()
+                await self.stopRecording(reason: .sleep)
             }
         }
     }
@@ -657,14 +686,12 @@ final class MeetingStore: ObservableObject {
     func setTeamsSpeakerNames(_ enabled: Bool) {
         guard !busy else { return }
         settings.teamsSpeakerNames = enabled
-        if enabled && !settings.automaticMeetingAudioSource { settings.audioSourceBundleID = TeamsAccessibility.bundleID }
         refreshTeamsSpeakerStatus()
     }
     func refreshTeamsSpeakerStatus() {
         guard !isRecording && !isStarting && !isStopping else { return }
         if !settings.teamsSpeakerNames { teamsSpeakerStatus = .disabled }
         else if settings.automaticMeetingAudioSource { teamsSpeakerStatus = TeamsAccessibility.trusted ? .automatic : .needsAccessibility }
-        else if settings.audioSourceBundleID != TeamsAccessibility.bundleID { teamsSpeakerStatus = .wrongAudioSource }
         else if !TeamsAccessibility.trusted { teamsSpeakerStatus = .needsAccessibility }
         else if NSRunningApplication.runningApplications(withBundleIdentifier: TeamsAccessibility.bundleID).isEmpty { teamsSpeakerStatus = .teamsNotRunning }
         else { teamsSpeakerStatus = .ready }
@@ -705,6 +732,17 @@ final class MeetingStore: ObservableObject {
         teamsWatcher = monitor
         monitor.start()
     }
+    /// The recognition vocabulary of the running recording. Pipelines read it at every connection, so it is
+    /// replaced as a whole. Rebuilt only when the title or the known names changed.
+    func refreshLiveKeyterms(meetingID: UUID, force: Bool = false) {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        let participants = meeting.participants ?? []
+        let signature = RecordingKeyterms.signature(title: meeting.title, participants: participants)
+        guard force || signature != liveKeytermSignature else { return }
+        liveKeytermSignature = signature
+        liveKeyterms.set(RecordingKeyterms.terms(ownerName: settings.taskOwnerName, participants: participants,
+                                                 vocabulary: settings.customVocabulary, title: meeting.title))
+    }
     private func drainTeamsObservations() {
         let pending = teamsInbox.drain()
         guard var session = attributionSession, activeSessionID == session.id,
@@ -717,6 +755,7 @@ final class MeetingStore: ObservableObject {
         if meetings[index].participants ?? [] != participants { meetings[index].participants = participants; changed = true }
         attributionSession = session
         if changed { markDirty(meetings[index].id) }
+        refreshLiveKeyterms(meetingID: meetings[index].id)
         reconcileTeamsTranscript()
     }
 
@@ -823,14 +862,15 @@ final class MeetingStore: ObservableObject {
             try await audioRouting.start(settings: requestedSettings) { selection in
                 try self.ensureRecordingSession(sessionID)
                 self.recordingAudioSelection = selection
-                if !selection.settings.usesTeamsNames {
-                    self.teamsSpeakerStatus = !selection.settings.teamsSpeakerNames ? .disabled :
-                        (requestedSettings.automaticMeetingAudioSource ? .meetingNotFound : .wrongAudioSource)
+                let attemptID = UUID()
+                self.beginRecordingSessionEntry(selection, attemptID: attemptID, automatic: requestedSettings.automaticMeetingAudioSource, meetingID: id)
+                if !selection.namesActive {
+                    self.teamsSpeakerStatus = !selection.namesWanted ? .disabled : .meetingNotFound
                     self.teamsSpeakerStatusText = self.teamsSpeakerStatus.displayName
                 }
                 do {
                     if let recordingAttempt = self.recordingAttempt { try await recordingAttempt(selection) }
-                    else { try await self.startRecordingAttempt(selection, sessionID: sessionID, meetingID: id) }
+                    else { try await self.startRecordingAttempt(selection, sessionID: sessionID, meetingID: id, attemptID: attemptID) }
                 } catch {
                     // An app disappearing before the clock starts may be retried with
                     // system audio. Fence callbacks and discard that attempt's resources.
@@ -842,15 +882,25 @@ final class MeetingStore: ObservableObject {
             }
             try ensureRecordingSession(sessionID)
             if audioFailureHandled { throw MeetingError.message(errorMessage ?? "Transcription could not be started.") }
+            let selection = recordingAudioSelection
+            // The capture clock normally starts the names; an attempt without one starts them here.
+            if selection?.namesActive == true, attributionSession == nil {
+                beginTeamsAttribution(origin: recordingHostOrigin ?? ProcessInfo.processInfo.systemUptime, sessionID: sessionID,
+                                      meetingID: id, enabled: true, startMonitor: recordingAttempt == nil)
+            }
             captureDidStart(at: Date().addingTimeInterval((recordingHostOrigin ?? ProcessInfo.processInfo.systemUptime) - ProcessInfo.processInfo.systemUptime))
-            status = "Recording · " + (recordingAudioSelection?.settings.transcriptionStatus ?? requestedSettings.transcriptionStatus)
+            status = "Recording · " + (recordingAudioSelection?.transcriptionStatus ?? requestedSettings.transcriptionStatus)
             timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.tick() }
             }
             timer?.tolerance = 0.1
-            startMeetingEndWatch(sessionID: sessionID)
+            // Late names follow word times, which only Deepgram has for an attempt that did not start with names.
+            let lateNames = selection.map { $0.namesWanted && !$0.namesActive && $0.settings.transcriptionProvider == .deepgram
+                && $0.teamsProbe != .needsAccessibility } ?? false
+            startTeamsCallWatch(sessionID: sessionID, lateNames: lateNames)
         } catch {
             guard !isQuitting, activeSessionID == sessionID else { return }
+            removeRecordingSessionEntry()
             activeCaptureAttemptID = nil
             await capture?.stop(); capture = nil
             await mePipeline?.cancel(); mePipeline = nil
@@ -865,25 +915,139 @@ final class MeetingStore: ObservableObject {
         }
     }
 
-    private func startMeetingEndWatch(sessionID: UUID) {
+    /// One Teams sample every 2 s serves both the automatic stop and names for a call that starts after the recording.
+    private func startTeamsCallWatch(sessionID: UUID, lateNames: Bool) {
         meetingEndTask?.cancel(); meetingEndTask = nil
-        guard settings.autoStopWhenMeetingEnds, let watch = meetingEndWatch else { return }
+        guard let watch = meetingEndWatch, settings.autoStopWhenMeetingEnds || lateNames else { return }
         meetingEndTask = Task { [weak self] in
             var policy = MeetingEndPolicy()
+            var namesPending = lateNames
+            var deferring = false
             while !Task.isCancelled {
                 let sample = await watch.sample()
-                guard !Task.isCancelled, let self, self.activeSessionID == sessionID, self.isRecording, !self.isStopping,
-                      self.settings.autoStopWhenMeetingEnds else { return }
-                if policy.observe(sample, at: watch.now()) {
-                    // Detach first: stopRecording cancels the watch and must not cancel this task mid-stop.
-                    self.meetingEndTask = nil
-                    await self.stopRecording()
-                    if !self.isRecording, self.activeSessionID == nil { self.status = "Meeting ended · Recording stopped automatically" }
-                    return
+                guard !Task.isCancelled, let self, self.activeSessionID == sessionID, self.isRecording, !self.isStopping else { return }
+                if namesPending, sample == .active {
+                    namesPending = false
+                    self.startLateTeamsNames(sessionID: sessionID)
+                }
+                let autoStop = self.settings.autoStopWhenMeetingEnds
+                if !autoStop && !namesPending { return }
+                if autoStop {
+                    let now = watch.now()
+                    if deferring, sample != .absent, sample != .notRunning {
+                        deferring = false
+                        Self.logger.info("meeting end deferral over, the Teams UI says \(String(describing: sample), privacy: .public) again")
+                    }
+                    if policy.observe(sample, at: now) {
+                        let absentFor = policy.absence(at: now) ?? MeetingEndPolicy.requiredAbsence
+                        var audio: TeamsCallAudio?
+                        var others = 0.0
+                        if sample != .notRunning {
+                            audio = await watch.audio()
+                            guard !Task.isCancelled, self.activeSessionID == sessionID, self.isRecording, !self.isStopping else { return }
+                            others = watch.othersAudibleSeconds?(MeetingEndJudge.audioWindow)
+                                ?? self.othersAudibility.audibleSeconds(now: ProcessInfo.processInfo.systemUptime, window: MeetingEndJudge.audioWindow)
+                        }
+                        switch MeetingEndJudge.judge(sample: sample, absentFor: absentFor, audio: audio, othersAudible: others) {
+                        case .stop(let evidence):
+                            // Detach first: stopRecording cancels the watch and must not cancel this task mid-stop.
+                            self.meetingEndTask = nil
+                            await self.stopRecording(reason: .meetingEnded, evidence: evidence)
+                            if !self.isRecording, self.activeSessionID == nil { self.status = "Meeting ended · Recording stopped automatically" }
+                            return
+                        case .deferred(let reason, let evidence):
+                            policy.veto()
+                            if !deferring {
+                                deferring = true
+                                Self.logger.info("meeting end deferred: Teams audio session active (\(reason, privacy: .public)) | \(evidence, privacy: .public)")
+                            }
+                        }
+                    }
                 }
                 try? await watch.pause()
             }
         }
+    }
+
+    /// The first active sample of a call that began after the recording starts the Teams names once.
+    private func startLateTeamsNames(sessionID: UUID) {
+        guard isRecording, !isStopping, activeSessionID == sessionID, attributionSession == nil,
+              let id = activeID, var selection = recordingAudioSelection else { return }
+        selection.teamsCall = true
+        selection.teamsProbe = .active
+        selection.explanation = ""
+        recordingAudioSelection = selection
+        updateRecordingSessionEntry { $0.teamsCall = true; $0.teamsProbe = "Active"; $0.explanation = nil }
+        beginTeamsAttribution(origin: recordingHostOrigin ?? ProcessInfo.processInfo.systemUptime, sessionID: sessionID,
+                              meetingID: id, enabled: true, startMonitor: recordingAttempt == nil)
+        refreshLiveKeyterms(meetingID: id)
+        teamsSpeakerStatus = .waitingForSpeaker
+        teamsSpeakerStatusText = teamsSpeakerStatus.displayName
+        Self.logger.info("Recording Teams call detected at \(Int(self.elapsed))s teamsNames=true")
+    }
+
+    // MARK: Recording attempts in the meeting file
+
+    private func beginRecordingSessionEntry(_ selection: RecordingAudioSelection, attemptID: UUID, automatic: Bool, meetingID: UUID) {
+        removeRecordingSessionEntry()
+        guard let index = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+        let source = selection.settings.audioSourceBundleID
+        let app = source.isEmpty || source == TeamsAccessibility.bundleID ? nil : NSRunningApplication.runningApplications(withBundleIdentifier: source).first
+        let provider = selection.settings.transcriptionProvider
+        let model = provider == .openai
+            ? [selection.openAIModel(for: .me), selection.openAIModel(for: .others)].reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }.joined(separator: "/")
+            : provider.supportedModel
+        let entry = RecordingSessionInfo(
+            id: attemptID, startedAt: Date(), meetingOffset: baseDuration,
+            audioKind: source.isEmpty ? "systemAudio" : source == TeamsAccessibility.bundleID ? "teamsProcess" : "app",
+            automatic: automatic, teamsCall: selection.teamsCall, teamsProbe: RecordingSessionInfo.probeName(selection.teamsProbe),
+            explanation: selection.explanation.isEmpty ? nil : selection.explanation,
+            appName: app.map { $0.localizedName ?? source } ?? (source.isEmpty || source == TeamsAccessibility.bundleID ? nil : source),
+            processId: app.map { Int($0.processIdentifier) },
+            microphone: .init(id: selection.settings.microphoneUID),
+            transcriptionProvider: RecordingSessionInfo.providerName(provider), transcriptionModel: model,
+            locale: selection.settings.locale)
+        meetings[index].recordingSessions = (meetings[index].recordingSessions ?? []) + [entry]
+        recordingEntryID = attemptID
+        markDirty(meetingID)
+    }
+
+    private func updateRecordingSessionEntry(_ change: (inout RecordingSessionInfo) -> Void) {
+        guard let entryID = recordingEntryID, let index = meetings.firstIndex(where: { $0.id == activeID }),
+              let entry = meetings[index].recordingSessions?.firstIndex(where: { $0.id == entryID }) else { return }
+        change(&meetings[index].recordingSessions![entry])
+        markDirty(meetings[index].id)
+    }
+
+    /// An attempt that never started capturing leaves no entry.
+    private func removeRecordingSessionEntry() {
+        guard let entryID = recordingEntryID else { return }
+        recordingEntryID = nil
+        guard let index = meetings.firstIndex(where: { $0.recordingSessions?.contains { $0.id == entryID } == true }) else { return }
+        meetings[index].recordingSessions?.removeAll { $0.id == entryID }
+        if meetings[index].recordingSessions?.isEmpty == true { meetings[index].recordingSessions = nil }
+        markDirty(meetings[index].id)
+    }
+
+    /// Stamps the stop before the final save. Returns false when the attempt was already closed.
+    @discardableResult
+    private func closeRecordingSessionEntry(reason: RecordingStopReason, evidence: String?) -> Bool {
+        var closed = false
+        let microphone = actualMicrophoneName
+        let stoppedAt = (elapsed * 1000).rounded() / 1000
+        updateRecordingSessionEntry { entry in
+            guard entry.stopReason == nil else { return }
+            entry.stoppedAt = stoppedAt
+            entry.stopReason = reason.rawValue
+            entry.stopEvidence = reason == .meetingEnded ? evidence : nil
+            if !microphone.isEmpty { entry.microphone = .init(id: entry.microphone?.id ?? "", name: microphone) }
+            closed = true
+        }
+        return closed
+    }
+
+    private func reopenRecordingSessionEntry() {
+        updateRecordingSessionEntry { $0.stoppedAt = nil; $0.stopReason = nil; $0.stopEvidence = nil }
     }
 
     private func ensureRecordingSession(_ sessionID: UUID) throws {
@@ -904,6 +1068,7 @@ final class MeetingStore: ObservableObject {
         captureStatus = ""; actualMicrophoneName = ""; captureState = nil; captureSourceStates = [:]
         audioFailureHandled = false
         _ = transcriptInbox.drain()
+        removeRecordingSessionEntry()
         if let attemptID, let index = meetings.firstIndex(where: { $0.id == meetingID }) {
             let paths = meetings[index].audioFiles.filter { URL(fileURLWithPath: $0).lastPathComponent.hasPrefix(attemptID.uuidString + "-") }
             for path in paths { try? FileManager.default.removeItem(atPath: path) }
@@ -914,11 +1079,10 @@ final class MeetingStore: ObservableObject {
         }
     }
 
-    private func startRecordingAttempt(_ selection: RecordingAudioSelection, sessionID: UUID, meetingID id: UUID) async throws {
+    private func startRecordingAttempt(_ selection: RecordingAudioSelection, sessionID: UUID, meetingID id: UUID, attemptID: UUID) async throws {
         let sessionSettings = selection.settings
-        let useTeamsNames = sessionSettings.usesTeamsNames
+        let useTeamsNames = selection.namesActive
         let improvedCapture = CapturePath.improved
-        let attemptID = UUID()
         activeCaptureAttemptID = attemptID
         // Check the selected app before permissions, model loading or audio files.
         try MeetingAudioSource.requireRunning(bundleID: sessionSettings.audioSourceBundleID)
@@ -950,12 +1114,15 @@ final class MeetingStore: ObservableObject {
             inbox.append(segment)
             Task { @MainActor in self?.drainTranscript(meetingID: id) }
         }
-        let onError: @Sendable (String) -> Void = { [weak self] text in
-            Task { @MainActor in
-                guard let self, self.activeSessionID == sessionID, self.activeCaptureAttemptID == attemptID, self.activeID == id else { return }
-                await self.handleCaptureFailure(text)
+        let failure: (RecordingStopReason) -> @Sendable (String) -> Void = { reason in
+            { [weak self] text in
+                Task { @MainActor in
+                    guard let self, self.activeSessionID == sessionID, self.activeCaptureAttemptID == attemptID, self.activeID == id else { return }
+                    await self.handleCaptureFailure(text, reason: reason)
+                }
             }
         }
+        let onError = failure(.pipelineFailed)
         let meURL = directory?.appendingPathComponent("\(recordingSuffix)-me.caf")
         let othersURL = directory?.appendingPathComponent("\(recordingSuffix)-others.caf")
         // State, gap and audio-anchor events from every provider share one inbox.
@@ -966,33 +1133,38 @@ final class MeetingStore: ObservableObject {
             }
         }
         if sessionSettings.transcriptionProvider == .deepgram {
+            refreshLiveKeyterms(meetingID: id, force: true)
+            let keyterms = liveKeyterms
             mePipeline = try DeepgramTranscriptionPipeline(speaker: .me, locale: locale, recordingURL: meURL,
                 apiKey: deepgramAPIKey, onSegment: onSegment, onEvent: onEvent, onError: onError,
-                sampleAccurateTimestamps: improvedCapture)
+                sampleAccurateTimestamps: improvedCapture, keyterms: { keyterms.get() })
             othersPipeline = try DeepgramTranscriptionPipeline(speaker: .others, locale: locale, recordingURL: othersURL,
                 apiKey: deepgramAPIKey, onSegment: onSegment, onEvent: onEvent, onError: onError,
-                sampleAccurateTimestamps: improvedCapture)
+                sampleAccurateTimestamps: improvedCapture, keyterms: { keyterms.get() })
         } else if sessionSettings.transcriptionProvider == .openWhispr {
             let server = localWhisperServer!
             mePipeline = try await ChunkedTranscriptionPipeline(speaker: .me, locale: locale, recordingURL: meURL, apiKey: "", model: "large-v3-turbo", onSegment: onSegment, onError: onError, onEvent: onEvent, localServer: server, wordTimestamps: useTeamsNames, sampleAccurateTimestamps: improvedCapture)
             othersPipeline = try await ChunkedTranscriptionPipeline(speaker: .others, locale: locale, recordingURL: othersURL, apiKey: "", model: "large-v3-turbo", onSegment: onSegment, onError: onError, onEvent: onEvent, localServer: server, wordTimestamps: useTeamsNames, sampleAccurateTimestamps: improvedCapture)
         } else {
-            mePipeline = try await ChunkedTranscriptionPipeline(speaker: .me, locale: locale, recordingURL: meURL, apiKey: apiKey, model: sessionSettings.openAIModel(for: .me), onSegment: onSegment, onError: onError, onEvent: onEvent, sampleAccurateTimestamps: improvedCapture)
-            othersPipeline = try await ChunkedTranscriptionPipeline(speaker: .others, locale: locale, recordingURL: othersURL, apiKey: apiKey, model: sessionSettings.openAIModel(for: .others), onSegment: onSegment, onError: onError, onEvent: onEvent, wordTimestamps: useTeamsNames, sampleAccurateTimestamps: improvedCapture)
+            mePipeline = try await ChunkedTranscriptionPipeline(speaker: .me, locale: locale, recordingURL: meURL, apiKey: apiKey, model: selection.openAIModel(for: .me), onSegment: onSegment, onError: onError, onEvent: onEvent, sampleAccurateTimestamps: improvedCapture)
+            othersPipeline = try await ChunkedTranscriptionPipeline(speaker: .others, locale: locale, recordingURL: othersURL, apiKey: apiKey, model: selection.openAIModel(for: .others), onSegment: onSegment, onError: onError, onEvent: onEvent, wordTimestamps: useTeamsNames, sampleAccurateTimestamps: improvedCapture)
         }
         if let meURL, let othersURL { paths = [meURL.path, othersURL.path] }
         try ensureRecordingSession(sessionID)
         let me = mePipeline!
         let others = othersPipeline!
         let captureEvents = captureEvents
+        let audibility = othersAudibility
+        audibility.reset()
         let capture = AudioCapture(onAudio: { speaker, buffer, time in
+            if speaker == .others { audibility.add(buffer, at: ProcessInfo.processInfo.systemUptime) }
             (speaker == .me ? me : others).append(buffer, at: time)
         }, onMeter: { [weak self] speaker, level in
             Task { @MainActor in
                 guard let self, self.activeSessionID == sessionID, self.activeCaptureAttemptID == attemptID, !self.isStopping else { return }
                 self.recordingActivity.receive(level, from: speaker)
             }
-        }, onError: onError, onEvent: { [weak self] event in
+        }, onError: failure(.captureFailed), onEvent: { [weak self] event in
             if captureEvents.append(event) {
                 Task { @MainActor in guard let self, self.activeCaptureAttemptID == attemptID else { return }; self.drainCaptureEvents(sessionID: sessionID, meetingID: id) }
             }
@@ -1017,6 +1189,7 @@ final class MeetingStore: ObservableObject {
     /// Session state is independent of the editor and can be exercised without audio hardware.
     func beginRecordingSession(for id: UUID) -> UUID? {
         guard !showOnboarding, !isSettingUp, !busy, meetings.contains(where: { $0.id == id }) else { return nil }
+        cancelChat(id)
         flush()
         isStarting = true
         errorMessage = nil
@@ -1109,19 +1282,21 @@ final class MeetingStore: ObservableObject {
         }
         transcript.append(segment)
     }
-    private func handleCaptureFailure(_ text: String) async {
+    private func handleCaptureFailure(_ text: String, reason: RecordingStopReason) async {
         guard !audioFailureHandled else { return }
         audioFailureHandled = true
         errorMessage = text
-        if isRecording { await stopRecording() }
+        if isRecording { await stopRecording(reason: reason) }
     }
-    func stopRecording() async {
+    func stopRecording(reason: RecordingStopReason = .manual, evidence: String? = nil) async {
         guard isRecording, !isStopping else { return }
         meetingEndTask?.cancel(); meetingEndTask = nil
         let finishingSessionID = activeSessionID
         isStopping = true
         status = "Finishing transcript…"
         tick()
+        // Stored with the first save of the stop, so the reason survives an unresponsive provider.
+        closeRecordingSessionEntry(reason: reason, evidence: evidence)
         timer?.invalidate(); timer = nil
         // Save before waiting on capture/recognition APIs, which may never reply.
         flush()
@@ -1179,7 +1354,7 @@ final class MeetingStore: ObservableObject {
         flush()
         activeID = nil; recordingOrigin = nil
         activeSessionID = nil; attributionSession = nil
-        recordingAudioSelection = nil; activeCaptureAttemptID = nil
+        recordingAudioSelection = nil; activeCaptureAttemptID = nil; recordingEntryID = nil
         isRecording = false; isStopping = false
         presentationMode = false
         recordingActivity.resetLevels()
@@ -1205,6 +1380,193 @@ final class MeetingStore: ObservableObject {
 
     func isDiarizing(_ meetingID: UUID) -> Bool { diarizationQueue.contains(meetingID) }
 
+    // MARK: Meeting chat
+
+    static let chatRecordingMessage = "Questions about the meeting are possible once the recording has ended."
+    static let chatBusyMessage = "Wait for the answer to the previous question."
+    static let chatMissingMessage = "The meeting no longer exists."
+    static let chatGenericFailure = "The answer could not be created. Check the network and try again."
+
+    func isRecordingMeeting(_ meetingID: UUID) -> Bool { activeID == meetingID && (isRecording || isStarting || isStopping) }
+    /// Finished meetings with typed notes or a transcript; never during their own recording.
+    func chatAvailable(_ meeting: Meeting) -> Bool { !isRecordingMeeting(meeting.id) && MeetingChat.hasSources(meeting) }
+
+    /// Asks one question. The chat does not use `busy`: it may run next to an enhancement (it changes no notes).
+    /// Question and answer are stored together once the answer is complete; failures store nothing.
+    func askAboutMeeting(_ meetingID: UUID, question: String) {
+        let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty, !isQuitting else { return }
+        func fail(_ message: String, configuration: Bool = false) {
+            chatFailures[meetingID] = ChatFailure(question: question, message: message, configuration: configuration)
+        }
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return fail(Self.chatMissingMessage) }
+        if isRecordingMeeting(meetingID) { return fail(Self.chatRecordingMessage) }
+        if chatPending[meetingID] != nil { return fail(Self.chatBusyMessage) }
+        guard MeetingChat.hasSources(meeting) else { return fail(MeetingChat.nothingToAskAbout) }
+        if let issue = enhancementConfigurationIssue { return fail(issue, configuration: true) }
+        chatFailures[meetingID] = nil
+        chatPending[meetingID] = question
+        let askedAt = Date(), history = meeting.chat ?? [], settings = settings, key = enhancementAPIKey
+        let answer = answerMeetingQuestion
+        chatTasks[meetingID] = Task { [weak self] in
+            let result: Result<String, Error>
+            do { result = .success(try await answer(meeting, history, question, settings, key)) }
+            catch { result = .failure(error) }
+            guard let self, !Task.isCancelled, self.chatPending[meetingID] == question else { return }
+            self.chatPending[meetingID] = nil; self.chatTasks[meetingID] = nil
+            switch result {
+            case .success(let text):
+                let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return fail(MeetingChat.emptyAnswer) }
+                // A meeting deleted meanwhile stores nothing.
+                guard let index = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+                self.meetings[index].chat = (self.meetings[index].chat ?? []) + [
+                    ChatMessage(role: ChatMessage.Role.user.rawValue, text: question, at: askedAt),
+                    ChatMessage(role: ChatMessage.Role.assistant.rawValue, text: text, at: Date())]
+                self.markDirty(meetingID)
+                if meetingID != self.activeID { self.scheduleSave() }
+            case .failure(let error):
+                if let service = error as? EnhancementServiceError { fail(service.message, configuration: service.kind == .configuration) }
+                else if case MeetingError.message(let message) = error { fail(message) }
+                else { fail(Self.chatGenericFailure) }
+            }
+        }
+    }
+
+    func retryChat(_ meetingID: UUID) {
+        guard let failure = chatFailures[meetingID] else { return }
+        askAboutMeeting(meetingID, question: failure.question)
+    }
+
+    /// Drops the waiting question and its error; nothing is stored.
+    func cancelChat(_ meetingID: UUID) {
+        chatTasks.removeValue(forKey: meetingID)?.cancel()
+        chatPending[meetingID] = nil
+        chatFailures[meetingID] = nil
+    }
+    func cancelAllChats() { for id in Set(chatTasks.keys).union(chatPending.keys).union(chatFailures.keys) { cancelChat(id) } }
+
+    /// "New chat": cancels a waiting question and removes the stored conversation.
+    func clearChat(_ meetingID: UUID) {
+        cancelChat(meetingID)
+        guard let index = meetings.firstIndex(where: { $0.id == meetingID }), meetings[index].chat != nil else { return }
+        meetings[index].chat = nil
+        markDirty(meetingID)
+        if meetingID != activeID { scheduleSave() }
+    }
+
+    // MARK: Image attachments
+
+    static let movingLibraryMessage = "Please wait until the meeting library has been moved."
+    static let clipboardUnreadableMessage = "The image on the clipboard could not be read."
+
+    /// Attaches one image. Not through `mutateMeeting`: images may be added during a recording and must
+    /// survive an enhancement that finishes meanwhile.
+    @discardableResult
+    func addAttachment(meetingID: UUID, data: Data, extension ext: String) -> MeetingAttachment? {
+        guard !isQuitting else { return nil }
+        guard !isMovingLibrary else { errorMessage = Self.movingLibraryMessage; return nil }
+        guard meetings.contains(where: { $0.id == meetingID }) else { return nil }
+        do {
+            let attachment = try repository.addAttachment(meetingID: meetingID, data: data, extension: ext)
+            guard let index = meetings.firstIndex(where: { $0.id == meetingID }) else { return nil }
+            meetings[index].attachments = (meetings[index].attachments ?? []) + [attachment]
+            markDirty(meetingID)
+            if meetingID != activeID { scheduleSave() }
+            return attachment
+        } catch AttachmentError.tooLarge {
+            errorMessage = "The image is larger than 50 MB and was not attached."
+        } catch {
+            errorMessage = "The image could not be attached: \(error.localizedDescription)"
+        }
+        return nil
+    }
+
+    @discardableResult
+    func removeAttachment(meetingID: UUID, attachmentID: UUID) -> Bool {
+        guard !isQuitting else { return false }
+        guard !isMovingLibrary else { errorMessage = Self.movingLibraryMessage; return false }
+        guard let attachment = meetings.first(where: { $0.id == meetingID })?.attachments?.first(where: { $0.id == attachmentID }) else { return false }
+        do { try repository.removeAttachment(meetingID: meetingID, fileName: attachment.fileName) }
+        catch { errorMessage = "The image could not be removed: \(error.localizedDescription)"; return false }
+        guard let index = meetings.firstIndex(where: { $0.id == meetingID }) else { return false }
+        meetings[index].attachments?.removeAll { $0.id == attachmentID }
+        if meetings[index].attachments?.isEmpty == true { meetings[index].attachments = nil }
+        markDirty(meetingID)
+        if meetingID != activeID { scheduleSave() }
+        return true
+    }
+
+    func attachmentURL(_ attachment: MeetingAttachment, meetingID: UUID) -> URL? {
+        repository.attachmentURL(meetingID: meetingID, fileName: attachment.fileName)
+    }
+
+    /// The drop decision of "My notes". Returns false to let the text view drop text as usual.
+    func dropImages(meetingID: UUID, from pasteboard: NSPasteboard) -> Bool {
+        guard let images = ClipboardImageReader.droppedImages(pasteboard) else { return false }
+        if images.isEmpty { errorMessage = Self.droppedImageUnreadableMessage; return true }
+        for image in images { addAttachment(meetingID: meetingID, data: image.data, extension: image.fileExtension) }
+        return true
+    }
+
+    /// Files a drag source wrote on request (screenshot thumbnail, Photos).
+    func attachDroppedFiles(meetingID: UUID, urls: [URL]) {
+        let images = ClipboardImageReader.images(fromFiles: urls)
+        if images.isEmpty { errorMessage = Self.droppedImageUnreadableMessage; return }
+        for image in images { addAttachment(meetingID: meetingID, data: image.data, extension: image.fileExtension) }
+    }
+    static let droppedImageUnreadableMessage = "The dropped image could not be read."
+
+    /// The paste decision of "My notes". Returns false to let the text view paste text as usual.
+    func pasteImages(meetingID: UUID, from pasteboard: NSPasteboard = .general) -> Bool {
+        guard let images = ClipboardImageReader.read(pasteboard) else { return false }
+        if images.isEmpty { errorMessage = Self.clipboardUnreadableMessage; return true }
+        for image in images { addAttachment(meetingID: meetingID, data: image.data, extension: image.fileExtension) }
+        return true
+    }
+
+    // MARK: Run post-processing again
+
+    static let rerunPostProcessingTitle = "Run post-processing again"
+    static let rerunPostProcessingHint = "Match speakers again, then enhance the notes"
+    static let rerunNotEnhancedRecordingStarted = "The notes were not enhanced because a recording started. Run post-processing again after it has ended."
+    static let rerunNoTranscript = "There is no transcript text yet. Your original notes stay saved."
+    /// How often the rerun checks whether speaker matching and other work are done.
+    var rerunPollInterval: Duration = .milliseconds(250)
+
+    func isRerunningPostProcessing(_ meetingID: UUID) -> Bool { rerunningID == meetingID }
+    func canRerunPostProcessing(_ meetingID: UUID) -> Bool {
+        !busy && rerunningID == nil && meetings.contains { $0.id == meetingID } && enhancementConfigurationIssue == nil
+    }
+    /// Shown next to the button while speakers are matched (not while enhancing).
+    func rerunProgress(_ meetingID: UUID) -> String {
+        guard rerunningID == meetingID, enhancingID != meetingID else { return "" }
+        return diarizationProgress.isEmpty ? "Matching speakers…" : diarizationProgress
+    }
+
+    /// Matches speakers again (when possible), waits for that run, then enhances on the transcript as it is then.
+    /// A failed or skipped matching never prevents the enhancement.
+    func rerunPostProcessing(meetingID: UUID) async {
+        guard canRerunPostProcessing(meetingID) else { return }
+        rerunningID = meetingID
+        defer { rerunningID = nil }
+        let queued = canRediarize(meetingID) && rediarize(meetingID: meetingID) != nil
+        while true {
+            guard meetings.contains(where: { $0.id == meetingID }) else { return }
+            // A recording holds the matching back and may take hours; enhancing would wait as long.
+            if isRecording || isStarting || isStopping { errorMessage = Self.rerunNotEnhancedRecordingStarted; return }
+            if isQuitting || Task.isCancelled { return }
+            let waitForMatching = (queued || isDiarizing(meetingID)) && !diarizationQueue.isEmpty
+            if !waitForMatching && !busy { break }
+            try? await Task.sleep(for: rerunPollInterval)
+        }
+        guard meetings.first(where: { $0.id == meetingID })?.transcriptText.isEmpty == false else {
+            errorMessage = Self.rerunNoTranscript
+            return
+        }
+        await enhanceNotes(meetingID: meetingID)
+    }
+
     /// Whether "Re-detect speakers" can start for the meeting now.
     func canRediarize(_ meetingID: UUID) -> Bool {
         guard settings.acousticSpeakerRecognition, !isQuitting, !isDiarizing(meetingID), activeID != meetingID,
@@ -1221,7 +1583,7 @@ final class MeetingStore: ObservableObject {
     /// Skips (status `.skipped`) when the setting is off, the transcript has no remote word times, no remote-channel
     /// audio was kept, or the models cannot be loaded. On failure the transcript stays unchanged.
     @discardableResult
-    func rediarize(meetingID: UUID) -> Task<Void, Never>? {
+    func rediarize(meetingID: UUID, forceEngine: Bool = false) -> Task<Void, Never>? {
         guard !isMovingLibrary else { return nil }
         // A run already queued for this meeting checks at its end whether the recordings changed meanwhile
         // (resumed recording) and then starts a fresh run itself.
@@ -1241,7 +1603,7 @@ final class MeetingStore: ObservableObject {
         let previous = diarizationTask
         let task = Task { [weak self] in
             await previous?.value
-            await self?.runDiarization(meetingID: meetingID)
+            await self?.runDiarization(meetingID: meetingID, forceEngine: forceEngine)
         }
         diarizationTask = task
         return task
@@ -1256,7 +1618,14 @@ final class MeetingStore: ObservableObject {
         }
     }
 
-    private func runDiarization(meetingID: UUID) async {
+    /// Engine name of the other app's cloud speaker separation, which this app never runs itself.
+    static let foreignCloudDiarizationEngine = "deepgram-prerecorded"
+
+    private static let speakerLogger = Logger(subsystem: "io.github.constipn.wallfly", category: "speakers")
+
+    /// Teams first: when the Teams names alone label the remote track well enough, no acoustic engine runs.
+    /// `forceEngine` runs the engine regardless (evaluation).
+    private func runDiarization(meetingID: UUID, forceEngine: Bool = false) async {
         var requeue = false
         defer {
             diarizationQueue.removeAll { $0 == meetingID }
@@ -1270,6 +1639,22 @@ final class MeetingStore: ObservableObject {
         guard !isQuitting, !Task.isCancelled, activeID != meetingID,
               let index = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
         let meeting = meetings[index]
+        if !forceEngine {
+            let decision = TeamsOnlyNaming.decide(meeting)
+            Self.speakerLogger.info("\(decision.describe(), privacy: .public)")
+            if decision.isSufficient {
+                var draft = meeting
+                draft.preserveManualBindings(previous: draft.diarization?.segments, next: nil)
+                TeamsOnlyNaming.apply(decision, to: &draft)
+                draft.purgeOthersAcoustics()
+                draft.diarization = DiarizationRun(engine: "teams", modelVersion: nil, threshold: nil, status: .completed,
+                    startedAt: meeting.diarization?.startedAt ?? Date(), finishedAt: Date(), message: nil, segments: nil)
+                meetings[index] = draft
+                persist(draft)
+                markAudioReadyForDeletion(meetingID)
+                return
+            }
+        }
         let files = existingOthersFiles(meeting)
         let diarizer = acousticDiarizer
         meetings[index].diarization = DiarizationRun(engine: diarizer.engine, modelVersion: diarizer.modelVersion,
@@ -1293,7 +1678,7 @@ final class MeetingStore: ObservableObject {
         case .success(let segments):
             guard !Task.isCancelled else { return finishDiarization(meetingID, status: .failed, message: "Cancelled.") }
             guard activeID != meetingID, let index = meetings.firstIndex(where: { $0.id == meetingID }) else {
-                return finishDiarization(meetingID, status: .skipped, message: "Recording was resumed; matching will follow after it stops.")
+                return finishDiarization(meetingID, status: .skipped, message: Meeting.resumedDiarizationMessage)
             }
             // Recording resumed and stopped during the run: its result misses the new audio. Discard it and run again.
             guard existingOthersFiles(meetings[index]) == files else {
@@ -1301,6 +1686,8 @@ final class MeetingStore: ObservableObject {
                 return
             }
             var updated = meetings[index]
+            // Names given to voices follow the voice, not the identity number of the old run.
+            updated.preserveManualBindings(previous: updated.diarization?.segments, next: segments)
             updated.applyAcousticFusion(segments: segments)
             updated.diarization = DiarizationRun(engine: diarizer.engine, modelVersion: diarizer.modelVersion,
                 threshold: diarizer.threshold, status: .completed, startedAt: meetings[index].diarization?.startedAt,
@@ -1524,6 +1911,7 @@ final class MeetingStore: ObservableObject {
     }
     func deleteMeeting(_ id: UUID) {
         guard !busy, let index = meetings.firstIndex(where: { $0.id == id }) else { return }
+        cancelChat(id)
         flush()
         let visibleIndex = visibleMeetings.firstIndex(where: { $0.id == id }) ?? 0
         let meeting = meetings[index]
@@ -1558,7 +1946,15 @@ final class MeetingStore: ObservableObject {
         if let sessionID = activeSessionID, let id = activeID { drainCaptureEvents(sessionID: sessionID, meetingID: id) }
         drainTeamsObservations()
         if let id = activeID { drainTranscript(meetingID: id) }
-        guard flush() else { return false }
+        // An attempt that never started capturing leaves no entry; a running one is stamped "quit".
+        if isStarting && !isRecording { removeRecordingSessionEntry() }
+        let closedForQuit = isRecording && !isStopping && closeRecordingSessionEntry(reason: .quit, evidence: nil)
+        cancelAllChats()
+        guard flush() else {
+            // The app stays open and keeps recording.
+            if closedForQuit { reopenRecordingSessionEntry() }
+            return false
+        }
         isQuitting = true
         // The acoustic run is local CPU work on saved audio: abandon it, never wait for it.
         diarizationTask?.cancel(); diarizationTask = nil
@@ -1595,6 +1991,7 @@ final class MeetingStore: ObservableObject {
 
     func moveLibrary(to destination: URL, remember: @escaping (URL) throws -> Void = LibraryLocation.remember) async {
         guard !busy, diarizationQueue.isEmpty, flush() else { return }
+        cancelAllChats()
         isMovingLibrary = true
         defer { isMovingLibrary = false }
         do {

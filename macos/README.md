@@ -58,10 +58,11 @@ The script creates a self-signed identity in `.local-signing/`. Keep that folder
 
 ## Privacy on the Mac
 
-- **Stored on your Mac:** meetings as JSON files in `~/Library/Application Support/Wallfly`, or a folder you pick in Settings. A cloud-synced folder will sync your meetings. By default, audio is deleted after processing; transcript, notes and speaker names are kept. You can choose to keep the audio.
+- **Stored on your Mac:** meetings as JSON files in `~/Library/Application Support/Wallfly`, or a folder you pick in Settings. A cloud-synced folder will sync your meetings. By default, audio is deleted after processing; transcript, notes and speaker names are kept. You can choose to keep the audio. Images you paste into your notes are stored next to the meeting and are never sent to an AI provider.
 - **Sent over the network**, only to the providers you choose:
   - Audio for transcription goes to Deepgram or OpenAI. With local Whisper, audio stays on your Mac.
-  - Your notes and the transcript go to the AI provider when you expand them. Turn this off, or use a local OpenAI-compatible server.
+  - With Deepgram, your name, the Teams participant names, your custom vocabulary and words from the meeting title are sent along as recognition hints.
+  - Your notes and the transcript go to the AI provider when you expand them or ask a question about the meeting. Turn this off, or use a local OpenAI-compatible server.
   - The speaker-recognition models are downloaded once from Hugging Face.
 - **Fully local:** local Whisper plus a local OpenAI-compatible server (or no AI notes) keeps meeting processing on your Mac. Install [OpenWhispr](https://github.com/OpenWhispr/openwhispr) separately and download the required models before working offline.
 - **Telemetry:** none. There is no Wallfly server and no account.

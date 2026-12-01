@@ -23,8 +23,8 @@ struct FusionAcousticSegment: Equatable, Sendable {
 
 /// Thresholds of the fusion (chosen defaults).
 struct FusionPolicy: Equatable, Sendable {
-    /// A word overlapping no segment takes the nearest segment within this distance.
-    var nearestSegmentTolerance: TimeInterval = 0.3
+    /// A word whose midpoint lies in no segment takes the nearest segment within this distance of the midpoint.
+    var nearestSegmentTolerance: TimeInterval = 0.5
     /// A sandwiched acoustic run shorter than this is diarizer jitter.
     var shortRunDuration: TimeInterval = 0.5
     /// A sandwiched acoustic run with at most this many words is diarizer jitter.
@@ -173,14 +173,17 @@ enum SpeakerFusion {
 
     // MARK: Acoustic identity per word
 
-    /// The speaker with the largest total overlap, else the nearest segment within tolerance; ties go to the lower id.
-    private static func acousticSpeaker(for word: FusionWord, in segments: [FusionAcousticSegment], policy: FusionPolicy) -> Int? {
+    /// The turn whose segment contains the word's midpoint: among those, the speaker with the largest overlap of
+    /// those segments with the word. Otherwise the segment nearest to the midpoint within tolerance. Ties: lower id.
+    static func acousticSpeaker(for word: FusionWord, in segments: [FusionAcousticSegment], policy: FusionPolicy) -> Int? {
+        let midpoint = (word.start + word.end) / 2
         var overlap: [Int: TimeInterval] = [:]
         var nearest: (distance: TimeInterval, speaker: Int)?
         for segment in segments {
-            let shared = min(word.end, segment.end) - max(word.start, segment.start)
-            if shared > 0 { overlap[segment.speaker, default: 0] += shared }
-            let distance = max(0, -shared)
+            if segment.start <= midpoint + epsilon, midpoint <= segment.end + epsilon {
+                overlap[segment.speaker, default: 0] += max(0, min(word.end, segment.end) - max(word.start, segment.start))
+            }
+            let distance = max(0, segment.start - midpoint, midpoint - segment.end)
             if nearest.map({ (distance, segment.speaker) < ($0.distance, $0.speaker) }) ?? true { nearest = (distance, segment.speaker) }
         }
         if let best = overlap.max(by: { ($0.value, $1.key) < ($1.value, $0.key) }) { return best.key }
